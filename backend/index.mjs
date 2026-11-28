@@ -407,18 +407,35 @@ export class WorkspaceGitStatusReader {
     const includeUntracked = options?.includeUntracked !== false;
     const cacheKey = `${directory}\0${includeUntracked ? "1" : "0"}`;
     const cached = this.#cache.get(cacheKey);
-    // Coalesce concurrent requests for the same (cwd, includeUntracked); honor forceRefresh once settled.
-    if (cached && (cached.expires === Infinity || (!forceRefresh && cached.expires > Date.now()))) {
-      return cached.value;
+    // Coalesce concurrent requests for the same (cwd, includeUntracked); honor forceRefresh once settled,
+    // and automatically bust the short TTL cache if .git/HEAD content or mtime changed on disk.
+    if (cached) {
+      if (cached.expires === Infinity) return cached.value;
+      if (!forceRefresh && cached.expires > Date.now()) {
+        if (cached.gitDir) {
+          const [fastHead, headStamp] = await Promise.all([
+            readHeadFileFast(cached.gitDir),
+            fileStamp(join(cached.gitDir, "HEAD")),
+          ]);
+          const sig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}`;
+          if (sig === cached.headSig) {
+            return cached.value;
+          }
+        } else {
+          return cached.value;
+        }
+      }
     }
     if (this.#active >= MAX_CONCURRENT) return { state: "unavailable", reason: "git-failed" };
 
     this.#active++;
     const entry = {
       expires: Infinity,
+      gitDir: null,
+      headSig: null,
       value: Promise.resolve({ state: "unavailable", reason: "git-failed" }),
     };
-    entry.value = this.#inspect(directory, includeUntracked, forceRefresh).finally(() => {
+    entry.value = this.#inspect(directory, includeUntracked, forceRefresh, entry).finally(() => {
       this.#active--;
       entry.expires = Date.now() + CACHE_TTL_MS;
     });
@@ -562,19 +579,105 @@ export class WorkspaceGitStatusReader {
     return info;
   }
 
-  async #inspect(cwd, includeUntracked, forceRefresh) {
+  /**
+   * Zero-spawn fast snapshot of HEAD, operation state, and ref/index mtime fingerprint.
+   * Holds no persistent OS file handles (safe for `git worktree remove` on Windows).
+   */
+  async #readHeadFingerprint(gitDir, commonDir) {
+    const [fastHead, headStamp, indexStamp, packedRefsStamp, operation] = await Promise.all([
+      readHeadFileFast(gitDir),
+      fileStamp(join(gitDir, "HEAD")),
+      fileStamp(join(gitDir, "index")),
+      fileStamp(join(commonDir, "packed-refs")),
+      detectGitOperation(gitDir),
+    ]);
+    let branch = null;
+    let head = null;
+    let branchRefStamp = "none";
+    if (fastHead?.kind === "branch") {
+      branch = fastHead.branch;
+      branchRefStamp = await fileStamp(join(commonDir, "refs", "heads", ...branch.split("/")));
+    } else if (fastHead?.kind === "detached") {
+      head = fastHead.head;
+    }
+    const fingerprint = [
+      fastHead?.kind ?? "fallback",
+      branch ?? "",
+      head ?? "",
+      operation ?? "",
+      headStamp,
+      branchRefStamp,
+      packedRefsStamp,
+      indexStamp,
+    ].join("|");
+    return {
+      fastHead,
+      branch,
+      head,
+      operation,
+      headStamp,
+      fingerprint,
+    };
+  }
+
+  /**
+   * Lightweight branch/HEAD/operation/index probe spawning ZERO git processes in steady state.
+   * Allows the Web UI to reflect `git checkout` / `git switch` / `git commit` / `git merge`
+   * within ~2 seconds even when full `git status` is backed off on a large Windows repo.
+   */
+  async readHead(cwd) {
+    if (this.#disposed) return { state: "unavailable", reason: "git-failed" };
+    let directory;
+    try {
+      directory = await realpath(cwd);
+    } catch {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    try {
+      const layout = await this.#resolveLayout(directory, false);
+      if (!layout) return { state: "not-repository" };
+      const snap = await this.#readHeadFingerprint(layout.gitDir, layout.commonDir);
+      return {
+        state: "ready",
+        branch: snap.branch,
+        head: snap.head,
+        operation: snap.operation,
+        isWorktree: layout.isWorktree,
+        resolvedByFastHead: snap.fastHead !== null,
+        fingerprint: snap.fingerprint,
+      };
+    } catch (error) {
+      if (
+        error &&
+        typeof error === "object" &&
+        error.code === 128 &&
+        typeof error.stderr === "string" &&
+        error.stderr.includes("not a git repository")
+      ) {
+        this.#layoutCache.delete(directory);
+        return { state: "not-repository" };
+      }
+      return { state: "unavailable", reason: "git-failed" };
+    }
+  }
+
+  async #inspect(cwd, includeUntracked, forceRefresh, cacheEntry = null) {
     const startedAt = performance.now();
     try {
       const layout = await this.#resolveLayout(cwd, forceRefresh);
       if (!layout) return { state: "not-repository" };
       const { root, gitDir, commonDir, canonGitDir, isWorktree, relativeCwd } = layout;
 
-      // Read HEAD directly from disk (0 git processes in the common case), alongside config & operation stat checks.
-      const [fastHead, configBody, operation] = await Promise.all([
-        readHeadFileFast(gitDir),
+      // Read HEAD/operation/ref/index stamps directly from disk (0 git processes in the common case).
+      const [headSnap, configBody] = await Promise.all([
+        this.#readHeadFingerprint(gitDir, commonDir),
         this.#resolveSanitizedConfig(cwd, gitDir, commonDir, forceRefresh),
-        detectGitOperation(gitDir),
       ]);
+      const { fastHead, operation, headStamp, fingerprint: headFingerprint } = headSnap;
+      if (cacheEntry) {
+        cacheEntry.gitDir = gitDir;
+        cacheEntry.headSig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}`;
+      }
 
       let branch;
       let refInfo;
@@ -632,6 +735,7 @@ export class WorkspaceGitStatusReader {
         operation,
         includeUntracked,
         durationMs,
+        headFingerprint,
         ...statusDetail,
         checkedAt: new Date().toISOString(),
       };
@@ -774,6 +878,15 @@ export async function activate(ctx) {
       return { state: "unavailable", reason: "no-directory" };
     }
     return reader.read(cwd, { forceRefresh, includeUntracked });
+  });
+
+  ctx.handle("gitHead", async (params) => {
+    const cwd =
+      params && typeof params === "object" && typeof params.cwd === "string" ? params.cwd : "";
+    if (!cwd || cwd.length > MAX_CWD_LENGTH || cwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    return reader.readHead(cwd);
   });
 
   return () => reader.dispose();

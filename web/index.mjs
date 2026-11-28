@@ -5,12 +5,15 @@ const DEFAULT_SETTINGS = {
 };
 const VALID_POLL_OPTIONS = new Set(["5", "10", "30", "0"]);
 const DOM_OBSERVER_THROTTLE_MS = 80;
+const HEAD_PROBE_MS = 2_000;
+const HEAD_PROBE_IDLE_MS = 15_000;
 const IDLE_THRESHOLD_MS = 5 * 60_000;
 const IDLE_POLL_MIN_MS = 60_000;
-const MEDIUM_SCAN_MS = 300;
-const MEDIUM_BACKOFF_MIN_MS = 30_000;
-const SLOW_SCAN_MS = 1_500;
-const SLOW_BACKOFF_MIN_MS = 60_000;
+const MEDIUM_SCAN_MS = 1_500;
+const MEDIUM_BACKOFF_MIN_MS = 20_000;
+const SLOW_SCAN_MS = 3_000;
+const SLOW_BACKOFF_MIN_MS = 45_000;
+const SLOW_WARNING_MS = 2_500;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const COPY = {
@@ -274,7 +277,7 @@ function computePopoverFingerprint(status, copy) {
     Boolean(ready?.isWorktree),
     ready?.operation ?? "",
     ready?.includeUntracked !== false,
-    (ready?.durationMs ?? 0) >= SLOW_SCAN_MS,
+    (ready?.durationMs ?? 0) >= SLOW_WARNING_MS,
     ready?.changedFiles ?? 0,
     ready?.staged ?? 0,
     ready?.unstaged ?? 0,
@@ -307,27 +310,64 @@ function positionPopover(anchor, panel) {
   panel.style.visibility = "visible";
 }
 
+function findMainConversationElement() {
+  const region = document.querySelector('[data-cx-region="conversation"]');
+  const scope =
+    region ?? (document.querySelector('[data-cx-region="app"]') === null ? document : null);
+  if (!scope) return null;
+  const candidates = scope.querySelectorAll("[data-conversation-session]");
+  for (const el of candidates) {
+    // Skip embedded/nested conversation cards rendered inside a parent conversation.
+    if (el.parentElement?.closest("[data-conversation-session]")) continue;
+    return el;
+  }
+  return null;
+}
+
 function mountToComposerDock(api) {
   const byRegion = api.dom.mount("composer-dock", "prepend");
   if (byRegion) return byRegion;
   // Compatibility fallback for CodexHost builds before `data-cx-region="composer-dock"`.
-  const dockEl =
-    document.querySelector('[data-cx-region="conversation"] [data-composer-dock]') ??
-    (document.querySelector('[data-cx-region="app"]') === null
-      ? document.querySelector("[data-composer-dock]")
-      : null);
+  const region = document.querySelector('[data-cx-region="conversation"]');
+  const scope =
+    region ?? (document.querySelector('[data-cx-region="app"]') === null ? document : null);
+  if (!scope) return undefined;
+  const docks = scope.querySelectorAll("[data-composer-dock]");
+  let dockEl = null;
+  for (const candidate of docks) {
+    const owner = candidate.closest("[data-conversation-session]");
+    if (owner && owner.parentElement?.closest("[data-conversation-session]")) continue;
+    dockEl = candidate;
+    break;
+  }
+  dockEl ??= docks[0] ?? null;
   if (!dockEl) return undefined;
   return api.dom.mount(dockEl, "prepend");
 }
 
 function readDomConversationSessionId() {
-  const host =
-    document.querySelector('[data-cx-region="conversation"] [data-conversation-session]') ??
-    (document.querySelector('[data-cx-region="app"]') === null
-      ? document.querySelector("[data-conversation-session]")
-      : null);
+  const host = findMainConversationElement();
   const raw = host?.getAttribute("data-conversation-session");
   return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+function resolveSummaryCwd(items, target) {
+  if (!target || typeof target !== "object") return null;
+  if (typeof target.cwd === "string" && target.cwd.length > 0) return target.cwd;
+  const byId = new Map();
+  for (const item of items) {
+    if (item && typeof item.sessionId === "string") byId.set(item.sessionId, item);
+  }
+  const visited = new Set([target.sessionId]);
+  let parentId = target.parentSessionId ?? target.parentId;
+  while (typeof parentId === "string" && parentId.length > 0 && !visited.has(parentId)) {
+    visited.add(parentId);
+    const parent = byId.get(parentId);
+    if (!parent) break;
+    if (typeof parent.cwd === "string" && parent.cwd.length > 0) return parent.cwd;
+    parentId = parent.parentSessionId ?? parent.parentId;
+  }
+  return null;
 }
 
 async function fetchSessionSummaryCompat(sessionId, signal) {
@@ -356,10 +396,14 @@ async function fetchSessionSummaryCompat(sessionId, signal) {
     let items = await invokeList({ sessionId });
     if (!items) items = await invokeList({});
     if (!items) return null;
-    return (
+    const target =
       items.find((item) => item && item.sessionId === sessionId) ??
-      (items.length === 1 ? items[0] : null)
-    );
+      (items.length === 1 ? items[0] : null);
+    if (!target) return null;
+    return {
+      ...target,
+      cwd: resolveSummaryCwd(items, target),
+    };
   } catch {
     return null;
   }
@@ -515,7 +559,10 @@ export function activate(api) {
   let popoverRefreshBtnEl = null;
   let lastPillKey = null;
   let lastPopoverKey = null;
+  let lastHeadFingerprint = null;
   let pollTimer = null;
+  let headProbeTimer = null;
+  let headProbeInFlight = false;
   let domThrottleTimer = null;
   let lastInteractionAt = Date.now();
   let lastInteractionSampleAt = lastInteractionAt;
@@ -535,6 +582,13 @@ export function activate(api) {
     }
   };
 
+  const clearHeadProbeTimer = () => {
+    if (headProbeTimer !== null) {
+      window.clearTimeout(headProbeTimer);
+      headProbeTimer = null;
+    }
+  };
+
   const computeEffectivePollMs = () => {
     const sec = Number(settings.pollIntervalSec);
     if (!Number.isFinite(sec) || sec <= 0) return 0;
@@ -550,6 +604,15 @@ export function activate(api) {
     return ms;
   };
 
+  const computeHeadProbeMs = () => {
+    const sec = Number(settings.pollIntervalSec);
+    if (!Number.isFinite(sec) || sec <= 0) return 0;
+    if (Date.now() - lastInteractionAt >= IDLE_THRESHOLD_MS) {
+      return HEAD_PROBE_IDLE_MS;
+    }
+    return Math.min(HEAD_PROBE_MS, sec * 1_000);
+  };
+
   const scheduleNextPoll = () => {
     clearPollTimer();
     if (disposed || api.signal.aborted) return;
@@ -561,6 +624,19 @@ export function activate(api) {
       if (disposed || api.signal.aborted) return;
       compatSession?.resync();
       void fetchStatus();
+    }, ms);
+  };
+
+  const scheduleNextHeadProbe = () => {
+    clearHeadProbeTimer();
+    if (disposed || api.signal.aborted) return;
+    if (document.visibilityState === "hidden") return;
+    if (!currentSession || currentSession.isRemote || !currentSession.cwd) return;
+    const ms = computeHeadProbeMs();
+    if (ms <= 0) return;
+    headProbeTimer = window.setTimeout(() => {
+      headProbeTimer = null;
+      void probeHead();
     }, ms);
   };
 
@@ -815,7 +891,7 @@ export function activate(api) {
         popoverEl.append(summary);
       }
 
-      if (typeof ready.durationMs === "number" && ready.durationMs >= SLOW_SCAN_MS) {
+      if (typeof ready.durationMs === "number" && ready.durationMs >= SLOW_WARNING_MS) {
         const slowWarn = document.createElement("div");
         slowWarn.className = "cx-git-ext-hint-warn";
         slowWarn.textContent = copy.slowHint;
@@ -972,6 +1048,86 @@ export function activate(api) {
     if (popoverOpen) renderPopover();
   };
 
+  const probeHead = async () => {
+    if (disposed || api.signal.aborted || document.visibilityState === "hidden") return;
+    const session = currentSession;
+    if (!session || session.isRemote || !session.cwd) return;
+    if (busy || headProbeInFlight) {
+      scheduleNextHeadProbe();
+      return;
+    }
+    headProbeInFlight = true;
+    const token = requestToken;
+    let triggeredFullRefresh = false;
+    try {
+      const quick = await api.backend.invoke("gitHead", { cwd: session.cwd });
+      if (
+        disposed ||
+        api.signal.aborted ||
+        token !== requestToken ||
+        currentSession?.id !== session.id ||
+        currentSession?.cwd !== session.cwd
+      ) {
+        return;
+      }
+      if (quick && typeof quick === "object" && quick.state === "ready") {
+        const currentReady =
+          statusState &&
+          statusState.sessionId === session.id &&
+          statusState.cwd === session.cwd &&
+          statusState.value?.state === "ready"
+            ? statusState.value
+            : null;
+        const headVisualChanged =
+          Boolean(currentReady) &&
+          quick.resolvedByFastHead &&
+          (quick.branch !== currentReady.branch ||
+            quick.operation !== currentReady.operation ||
+            (quick.branch === null && quick.head && quick.head !== currentReady.head));
+        const fingerprintChanged =
+          typeof quick.fingerprint === "string" &&
+          lastHeadFingerprint !== null &&
+          quick.fingerprint !== lastHeadFingerprint;
+        if (typeof quick.fingerprint === "string") {
+          lastHeadFingerprint = quick.fingerprint;
+        }
+        if (headVisualChanged || fingerprintChanged || !currentReady) {
+          if (headVisualChanged && currentReady) {
+            // Reflect branch/operation switch in the pill immediately without waiting for `git status`.
+            statusState = {
+              sessionId: session.id,
+              cwd: session.cwd,
+              value: {
+                ...currentReady,
+                branch: quick.branch,
+                ...(quick.head ? { head: quick.head } : {}),
+                operation: quick.operation,
+              },
+            };
+            render();
+          }
+          triggeredFullRefresh = true;
+          void fetchStatus({ forceRefresh: true });
+        }
+      } else if (
+        quick &&
+        typeof quick === "object" &&
+        quick.state === "not-repository" &&
+        statusState?.value?.state === "ready"
+      ) {
+        triggeredFullRefresh = true;
+        void fetchStatus({ forceRefresh: true });
+      }
+    } catch {
+      // Ignore probe errors (or backends without `gitHead`); full poll loop remains active.
+    } finally {
+      headProbeInFlight = false;
+      if (!disposed && !api.signal.aborted && !triggeredFullRefresh) {
+        scheduleNextHeadProbe();
+      }
+    }
+  };
+
   const fetchStatus = async ({ forceRefresh = false } = {}) => {
     if (disposed || api.signal.aborted) return;
     if (document.visibilityState === "hidden" && !forceRefresh) return;
@@ -979,12 +1135,16 @@ export function activate(api) {
     const session = currentSession;
     if (!session) {
       clearPollTimer();
+      clearHeadProbeTimer();
+      lastHeadFingerprint = null;
       statusState = null;
       render();
       return;
     }
     if (session.isRemote) {
       clearPollTimer();
+      clearHeadProbeTimer();
+      lastHeadFingerprint = null;
       statusState = {
         sessionId: session.id,
         cwd: session.cwd,
@@ -995,6 +1155,8 @@ export function activate(api) {
     }
     if (!session.cwd) {
       clearPollTimer();
+      clearHeadProbeTimer();
+      lastHeadFingerprint = null;
       statusState = {
         sessionId: session.id,
         cwd: null,
@@ -1021,6 +1183,9 @@ export function activate(api) {
         if (result.state === "ready") {
           lastDurationMs = typeof result.durationMs === "number" ? result.durationMs : 0;
           consecutiveTimeouts = 0;
+          if (typeof result.headFingerprint === "string") {
+            lastHeadFingerprint = result.headFingerprint;
+          }
         } else if (result.state === "unavailable" && result.reason === "timeout") {
           lastDurationMs = typeof result.durationMs === "number" ? result.durationMs : 5_000;
           consecutiveTimeouts++;
@@ -1042,8 +1207,10 @@ export function activate(api) {
         render();
         if (statusState && shouldDisplayStatus(statusState.value)) {
           scheduleNextPoll();
+          scheduleNextHeadProbe();
         } else {
           clearPollTimer();
+          clearHeadProbeTimer();
         }
       }
     }
@@ -1055,6 +1222,7 @@ export function activate(api) {
     settings = next;
     if (previous.pollIntervalSec !== next.pollIntervalSec) {
       scheduleNextPoll();
+      scheduleNextHeadProbe();
     }
     if (previous.includeUntracked !== next.includeUntracked) {
       void fetchStatus({ forceRefresh: true });
@@ -1076,10 +1244,13 @@ export function activate(api) {
       requestToken++;
       lastDurationMs = 0;
       consecutiveTimeouts = 0;
+      lastHeadFingerprint = null;
+      clearPollTimer();
+      clearHeadProbeTimer();
       closePopover(false);
       statusState = null;
       render();
-      void fetchStatus();
+      void fetchStatus({ forceRefresh: true });
     } else if (runningChanged) {
       void fetchStatus({ forceRefresh: !nextSession?.running });
     }
@@ -1126,18 +1297,19 @@ export function activate(api) {
   const onVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
       clearPollTimer();
+      clearHeadProbeTimer();
     } else {
       lastInteractionAt = Date.now();
       lastInteractionSampleAt = lastInteractionAt;
       compatSession?.resync();
-      void fetchStatus();
+      void fetchStatus({ forceRefresh: true });
     }
   };
   const onFocus = () => {
     lastInteractionAt = Date.now();
     lastInteractionSampleAt = lastInteractionAt;
     compatSession?.resync();
-    void fetchStatus();
+    void fetchStatus({ forceRefresh: true });
   };
 
   document.addEventListener("keydown", onKeyDown);
@@ -1188,6 +1360,7 @@ export function activate(api) {
       domThrottleTimer = null;
     }
     clearPollTimer();
+    clearHeadProbeTimer();
     document.removeEventListener("keydown", onKeyDown);
     document.removeEventListener("pointerdown", onPointerDown, true);
     document.removeEventListener("visibilitychange", onVisibilityChange);

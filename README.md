@@ -18,8 +18,9 @@ CodexHost unified Host extension (`manifestVersion: 2`, `web` + `backend`, zero 
   - One-click copy for branch name, `HEAD` SHA, and repository path
   - Scan duration (`ms`), slow-repo hints, and manual refresh
 - **Performance-hardened runtime**:
+  - Zero-spawn `gitHead` probe every `2s` detects branch switches (`git checkout` / `git switch`), commits, staging, and rebase/merge states immediately — even on large Windows repositories where full `git status` is backed off
   - Steady-state polls spawn **only 1 `git status` process** (pure-file `HEAD` parsing, `mtime`-cached layout/config/refs, and persistent per-repo sandboxed `GIT_DIR` under `ctx.dataDir/sandboxes`)
-  - Adaptive backoff on slow/timed-out repositories (`30s` / `60s`) and idle tabs (`60s`), pauses when tab is hidden
+  - Adaptive backoff on slow/timed-out repositories (`20s` / `45s`) and idle tabs (`60s`), pauses when tab is hidden
   - Single throttled `MutationObserver` and fingerprint-diffed DOM updates that preserve focus and scroll position
 - **Declarative settings (`settingsSchema`)**:
   - `pollIntervalSec`: `5s` / `10s` / `30s` / manual only
@@ -42,7 +43,7 @@ CodexHost unified Host extension (`manifestVersion: 2`, `web` + `backend`, zero 
 
 ## Installation
 
-1. Install from the **CodexHost Extension Marketplace**, or download `codexhost-git-branch-status-v0.3.0.zip` from [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases).
+1. Install from the **CodexHost Extension Marketplace**, or download `codexhost-git-branch-status-v0.3.1.zip` from [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases).
 2. In CodexHost Web → **Plugins** (or Desktop → **Settings → Plugins**), import the `.zip` and enable **Git Branch Status**.
 
 ## Development
@@ -63,11 +64,11 @@ npm run build
 
 - **输入框下方轻量胶囊**：显示当前分支（或分离头 `HEAD · <sha>`）、linked worktree 标识（`WT`）、进行中的 Git 操作状态（`REBASING` / `MERGING` / `CHERRY-PICK` / `REVERTING` / `BISECT` / `APPLYING`）、上游领先/落后计数（`↑N ↓M`）及变更文件数（冲突时红色高亮 `! N`）。
 - **详情浮层与一键复制**：查看分支、提交 SHA、仓库根目录、相对子目录、上游跟踪分支、四项统计（已暂存 / 未暂存 / 未跟踪 / 冲突）与最多 30 条变更文件预览（含重命名路径与单文件路径复制），支持 `Escape` 焦点还原与手动刷新。
-- **性能与省资源优化**：稳态轮询仅启动 **1 次 `git status`**（纯文件读 `HEAD`、`mtime` 缓存仓库布局/配置/引用、持久化沙箱目录），支持大仓库自适应退避、闲置降频与后台标签暂停。
+- **性能与实时响应**：每 `2s` 通过零子进程 `gitHead` 快速探测 `.git/HEAD` / 操作状态 / 索引变化（即使在大型 Windows 仓库的 `git status` 降频期间也能在 2 秒内实时切换分支）；稳态完整轮询仅启动 **1 次 `git status`**，支持大仓库自适应退避、闲置降频与后台标签暂停。
 - **插件设置项**：支持在插件详情页直接配置自动刷新间隔、胶囊是否显示 `↑/↓`、以及是否扫描未跟踪文件。
 - **只读沙箱安全**：后台仅通过 `execFile("git", ...)`（无 shell）在白名单隔离 `GIT_DIR` 中只读查询，彻底阻断恶意仓库的 `filter.*`、`includeIf`、`.git/info/attributes`、`core.fsmonitor` 与子模块 filter 执行，绝不触发网络请求。
 
 ### 安装方式
 
-1. 在 CodexHost 插件市场搜索安装，或前往 [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases) 下载 `codexhost-git-branch-status-v0.3.0.zip`。
+1. 在 CodexHost 插件市场搜索安装，或前往 [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases) 下载 `codexhost-git-branch-status-v0.3.1.zip`。
 2. 在 CH Web「插件」页面导入 `.zip` 并启用 **Git 分支状态**。

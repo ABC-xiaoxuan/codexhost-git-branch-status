@@ -46,7 +46,7 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "git-branch-status");
-  assert.equal(manifest.version, "0.3.0");
+  assert.equal(manifest.version, "0.3.1");
   assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
@@ -108,12 +108,27 @@ test("backend steady-state poll spawns only 1 git process, reuses sandbox, and i
   assert.equal(excluded.state, "ready");
   assert.equal(excluded.untracked, 0, "updated .git/info/exclude must be reflected in reused sandbox");
 
-  // Switching branch invalidates HEAD/ref cache cleanly without forceRefresh.
-  t.mock.timers.tick(2_100);
+  // Switching branch immediately busts the 2s result cache without waiting for TTL or forceRefresh,
+  // and readHead() detects branch switches & index changes with ZERO git process spawns.
+  const headBeforeSwitch = await reader.readHead(root);
+  assert.equal(headBeforeSwitch.state, "ready");
+  assert.equal(headBeforeSwitch.branch, "main");
+  const spawnsBeforeHeadProbe = reader.gitSpawnCount;
   git("checkout", "-b", "feat/fast");
+  const headAfterSwitch = await reader.readHead(root);
+  assert.equal(headAfterSwitch.state, "ready");
+  assert.equal(headAfterSwitch.branch, "feat/fast");
+  assert.notEqual(headAfterSwitch.fingerprint, headBeforeSwitch.fingerprint);
+  assert.equal(
+    reader.gitSpawnCount,
+    spawnsBeforeHeadProbe,
+    "readHead() must detect branch switches with ZERO git spawns",
+  );
+  // Note: do NOT advance Date mock timer — 2s TTL cache must still bust immediately on HEAD change!
   const switched = await reader.read(root);
   assert.equal(switched.state, "ready");
   assert.equal(switched.branch, "feat/fast");
+  assert.equal(typeof switched.headFingerprint, "string");
 });
 
 test("backend reads files list, worktree, subdir, includeUntracked, operation, upstream/gone, and conflicts", async (t) => {
@@ -473,7 +488,7 @@ test("web frontend preserves DOM identity on unchanged refreshes, copies file pa
               isWorktree: true,
               operation: "rebase",
               includeUntracked: params.includeUntracked,
-              durationMs: callCount === 1 ? 42 : 1_850,
+              durationMs: callCount === 1 ? 42 : 2_850,
               changedFiles: params.includeUntracked ? 3 : 2,
               staged: 1,
               unstaged: 1,
@@ -524,9 +539,9 @@ test("web frontend preserves DOM identity on unchanged refreshes, copies file pa
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(copiedTexts.at(-1), "src/new.ts");
 
-    // Manual refresh returning identical status except slow durationMs (1850ms):
+    // Manual refresh returning identical status except slow durationMs (2850ms):
     // Pill button DOM element identity must be preserved (no unnecessary pill rebuild!),
-    // while popover updates to display the slow-repo warning and 1850ms duration.
+    // while popover updates to display the slow-repo warning and 2850ms duration.
     dialog.querySelector(".cx-git-ext-refresh").click();
     await new Promise((r) => setTimeout(r, 25));
     assert.strictEqual(
@@ -534,10 +549,10 @@ test("web frontend preserves DOM identity on unchanged refreshes, copies file pa
       pillBefore,
       "Pill DOM must not be destroyed/rebuilt when visual pill fingerprint is unchanged",
     );
-    assert.match(document.querySelector(".cx-git-ext-panel").textContent, /1850ms/);
+    assert.match(document.querySelector(".cx-git-ext-panel").textContent, /2850ms/);
     assert.ok(
       document.querySelector(".cx-git-ext-hint-warn"),
-      "Slow scan (>=1500ms) should display slow-repo warning hint",
+      "Slow scan (>=2500ms) should display slow-repo warning hint",
     );
 
     // Another refresh with identical slow-state fingerprint keeps popover list DOM intact in place.
@@ -612,6 +627,7 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
   const sessionMap = {
     "thread-1": { sessionId: "thread-1", cwd: "/repo/legacy-a", running: false, blank: false },
     "thread-2": { sessionId: "thread-2", cwd: "/repo/legacy-b", running: false, blank: false },
+    "child-1": { sessionId: "child-1", parentSessionId: "thread-2", cwd: null, running: false, blank: false },
   };
   let fetchCalls = 0;
   globalThis.fetch = async (_url, init) => {
@@ -620,10 +636,14 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     const body = JSON.parse(init.body);
     const id = body.payload.args.request.sessionId;
     const item = sessionMap[id];
+    const items = item ? [item] : [];
+    if (item?.parentSessionId && sessionMap[item.parentSessionId]) {
+      items.push(sessionMap[item.parentSessionId]);
+    }
     return {
       ok: true,
       async json() {
-        return { result: { ok: true, value: { items: item ? [item] : [] } } };
+        return { result: { ok: true, value: { items } } };
       },
     };
   };
@@ -710,6 +730,15 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     assert.match(pill.textContent, /dev/);
     assert.doesNotMatch(pill.textContent, /●/);
 
+    // Subagent without its own cwd inherits parent's cwd in compat mode.
+    document
+      .querySelector("[data-conversation-session]")
+      .setAttribute("data-conversation-session", "child-1");
+    await new Promise((r) => setTimeout(r, 150));
+    pill = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pill);
+    assert.match(pill.textContent, /dev/);
+
     controller.abort();
     dispose?.();
     assert.equal(document.querySelector('[data-cx-web-ext-mount="git-branch-status"]'), null);
@@ -722,6 +751,158 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     });
     globalThis.MutationObserver = prevMutationObserver;
     globalThis.fetch = prevFetch;
+    dom.window.close();
+  }
+});
+
+test("web frontend fast gitHead probe switches branch within ~2s even when slow gitStatus is backed off", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><body><div data-cx-region="app"><main data-cx-region="conversation"><div data-cx-region="composer-dock"><span id="meter"></span></div></main></div></body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: dom.window.navigator,
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  try {
+    const controller = new AbortController();
+    let currentBranch = "main";
+    let statusCalls = 0;
+    let headCalls = 0;
+    let releaseSecondStatus;
+    const secondStatusGate = new Promise((r) => {
+      releaseSecondStatus = r;
+    });
+
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          const parent =
+            target === "composer-dock"
+              ? document.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]')
+              : null;
+          if (!parent) return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") parent.prepend(container);
+          else parent.append(container);
+          return { container, dispose: () => container.remove() };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: {
+        get: async () => ({ pollIntervalSec: "30", showAheadBehindInPill: true, includeUntracked: true }),
+        set: async (v) => v,
+        onChange: () => () => {},
+      },
+      backend: {
+        async invoke(method, params) {
+          if (method === "gitHead") {
+            headCalls++;
+            return {
+              state: "ready",
+              branch: currentBranch,
+              head: null,
+              operation: null,
+              isWorktree: false,
+              resolvedByFastHead: true,
+              fingerprint: `branch|${currentBranch}||`,
+            };
+          }
+          if (method === "gitStatus") {
+            statusCalls++;
+            if (statusCalls === 2) {
+              assert.equal(params.forceRefresh, true);
+              await secondStatusGate;
+            }
+            return {
+              state: "ready",
+              root: "/repo/slow",
+              relativeCwd: null,
+              branch: currentBranch,
+              head: "abcdef1234567",
+              upstream: null,
+              ahead: null,
+              behind: null,
+              isWorktree: false,
+              operation: null,
+              includeUntracked: true,
+              durationMs: 3_500, // Triggers 45s full-status backoff
+              headFingerprint: `branch|${currentBranch}||`,
+              changedFiles: currentBranch === "main" ? 0 : 1,
+              staged: 0,
+              unstaged: currentBranch === "main" ? 0 : 1,
+              untracked: 0,
+              conflicted: 0,
+              files: [],
+              filesTruncated: 0,
+              checkedAt: new Date().toISOString(),
+            };
+          }
+          throw new Error(`Unexpected method: ${method}`);
+        },
+      },
+      session: {
+        getActive: () => ({
+          id: "s-slow",
+          title: "Slow Repo",
+          cwd: "/repo/slow",
+          workspaceId: "ws-1",
+          isBlank: false,
+          isRemote: false,
+          running: true,
+        }),
+        onChange: () => () => {},
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(document.querySelector(".cx-git-ext-pill").textContent, /main/);
+    assert.equal(statusCalls, 1);
+
+    // Switch branch mid-conversation while full gitStatus is backed off to 45s!
+    currentBranch = "feat/live-switch";
+    // Wait for the 2s gitHead probe to fire (well before 45s backoff!).
+    await new Promise((r) => setTimeout(r, 2_250));
+
+    assert.ok(headCalls >= 1, "gitHead probe should have fired within ~2s");
+    // Even BEFORE the slow 2nd gitStatus resolves, optimistic pill update already reflects the new branch!
+    assert.match(document.querySelector(".cx-git-ext-pill").textContent, /feat\/live-switch/);
+    assert.equal(statusCalls, 2, "gitHead branch change must immediately trigger full gitStatus refresh");
+
+    // Release slow 2nd gitStatus and verify changed file count catches up too.
+    releaseSecondStatus();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(document.querySelector(".cx-git-ext-pill").textContent, /● 1/);
+
+    controller.abort();
+    dispose?.();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
     dom.window.close();
   }
 });

@@ -5,7 +5,7 @@
     "en": "Git Branch Status",
     "zh-CN": "Git 分支状态"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": {
     "en": "Show live read-only Git branch, sync status, and changed files below the Web composer",
     "zh-CN": "在 Web 输入框下方实时展示只读 Git 分支、同步状态与变更文件清单"
