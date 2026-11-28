@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -13,13 +14,18 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const MAX_EXCLUDE_BYTES = 256 * 1024;
 const MAX_HEAD_BYTES = 4 * 1024;
+const MAX_GITDIR_BYTES = 4 * 1024;
+const MAX_WORKTREES = 32;
+const MAX_RETURNED_WORKTREES = 16;
+const ACTIVE_WORKTREE_WINDOW_MS = 24 * 60 * 60 * 1_000;
+const ACTIVE_WORKTREE_MIN_LEAD_MS = 50;
 const CACHE_TTL_MS = 2_000;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CONCURRENT = 4;
@@ -197,6 +203,38 @@ async function fileStamp(target) {
     return `${info.mtimeMs}:${info.size}`;
   } catch {
     return "absent";
+  }
+}
+
+async function fileMtimeMs(target) {
+  try {
+    const info = await stat(target);
+    return info.mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function isInsideDir(childCanon, parentCanon) {
+  if (!childCanon || !parentCanon) return false;
+  if (childCanon === parentCanon) return true;
+  const prefix = parentCanon.endsWith(sep) ? parentCanon : `${parentCanon}${sep}`;
+  return childCanon.startsWith(prefix);
+}
+
+async function readWorktreeRootFromGitdir(wtGitDir) {
+  const gitdirFile = join(wtGitDir, "gitdir");
+  try {
+    const info = await lstat(gitdirFile);
+    if (!info.isFile() || info.size > MAX_GITDIR_BYTES) return null;
+    const raw = (await readFile(gitdirFile, "utf8")).trim();
+    if (!raw || raw.includes("\0") || raw.includes("\n")) return null;
+    const gitFilePath = resolve(wtGitDir, raw);
+    const wtRoot = dirname(gitFilePath);
+    if (!(await pathExists(wtRoot))) return null;
+    return wtRoot;
+  } catch {
+    return null;
   }
 }
 
@@ -405,19 +443,24 @@ export class WorkspaceGitStatusReader {
     }
     const forceRefresh = options?.forceRefresh === true;
     const includeUntracked = options?.includeUntracked !== false;
-    const cacheKey = `${directory}\0${includeUntracked ? "1" : "0"}`;
+    const followActiveWorktree = options?.followActiveWorktree !== false;
+    const targetCwd =
+      typeof options?.targetCwd === "string" && options.targetCwd.length > 0
+        ? options.targetCwd
+        : null;
+    const cacheKey = `${directory}\0${includeUntracked ? "1" : "0"}\0${followActiveWorktree ? "1" : "0"}\0${targetCwd ?? ""}`;
     const cached = this.#cache.get(cacheKey);
-    // Coalesce concurrent requests for the same (cwd, includeUntracked); honor forceRefresh once settled,
-    // and automatically bust the short TTL cache if .git/HEAD content or mtime changed on disk.
+    // Coalesce concurrent requests; automatically bust the short TTL cache if .git/HEAD or worktrees changed on disk.
     if (cached) {
       if (cached.expires === Infinity) return cached.value;
       if (!forceRefresh && cached.expires > Date.now()) {
-        if (cached.gitDir) {
-          const [fastHead, headStamp] = await Promise.all([
+        if (cached.gitDir && cached.commonDir) {
+          const [fastHead, headStamp, worktreesStamp] = await Promise.all([
             readHeadFileFast(cached.gitDir),
             fileStamp(join(cached.gitDir, "HEAD")),
+            fileStamp(join(cached.commonDir, "worktrees")),
           ]);
-          const sig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}`;
+          const sig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}:${worktreesStamp}`;
           if (sig === cached.headSig) {
             return cached.value;
           }
@@ -432,10 +475,15 @@ export class WorkspaceGitStatusReader {
     const entry = {
       expires: Infinity,
       gitDir: null,
+      commonDir: null,
       headSig: null,
       value: Promise.resolve({ state: "unavailable", reason: "git-failed" }),
     };
-    entry.value = this.#inspect(directory, includeUntracked, forceRefresh, entry).finally(() => {
+    entry.value = this.#inspect(
+      directory,
+      { includeUntracked, forceRefresh, followActiveWorktree, targetCwd },
+      entry,
+    ).finally(() => {
       this.#active--;
       entry.expires = Date.now() + CACHE_TTL_MS;
     });
@@ -621,11 +669,197 @@ export class WorkspaceGitStatusReader {
   }
 
   /**
-   * Lightweight branch/HEAD/operation/index probe spawning ZERO git processes in steady state.
-   * Allows the Web UI to reflect `git checkout` / `git switch` / `git commit` / `git merge`
+   * Pure-fs discovery of the main working tree and all existing linked worktrees under
+   * `<commonDir>/worktrees` (zero `git` subprocesses, zero persistent file handles).
+   */
+  async #scanWorktrees(sessionLayout) {
+    const { commonDir } = sessionLayout;
+    const [canonCommonDir, canonTmpDir] = await Promise.all([
+      normalizeCanonicalPath(commonDir),
+      normalizeCanonicalPath(tmpdir()),
+    ]);
+
+    const readOneEntry = async (wtPath, wtGitDir, isMain, isTemp) => {
+      const [fastHead, operation, headMtime, indexMtime, locked, canonPath, canonGitDir] =
+        await Promise.all([
+          readHeadFileFast(wtGitDir),
+          detectGitOperation(wtGitDir),
+          fileMtimeMs(join(wtGitDir, "HEAD")),
+          fileMtimeMs(join(wtGitDir, "index")),
+          isMain ? Promise.resolve(false) : pathExists(join(wtGitDir, "locked")),
+          normalizeCanonicalPath(wtPath),
+          normalizeCanonicalPath(wtGitDir),
+        ]);
+      const branch = fastHead?.kind === "branch" ? fastHead.branch : null;
+      const head = fastHead?.kind === "detached" ? fastHead.head : null;
+      const branchRefMtime = branch
+        ? await fileMtimeMs(join(commonDir, "refs", "heads", ...branch.split("/")))
+        : 0;
+      const activityMs = Math.max(headMtime, indexMtime, branchRefMtime);
+      return {
+        path: wtPath,
+        canonPath,
+        gitDir: wtGitDir,
+        canonGitDir,
+        name: basename(wtPath) || wtPath,
+        branch,
+        head,
+        operation,
+        locked,
+        isMain,
+        isTemp,
+        activityMs,
+      };
+    };
+
+    let mainEntry = null;
+    if (!sessionLayout.isWorktree) {
+      mainEntry = await readOneEntry(sessionLayout.root, sessionLayout.gitDir, true, false);
+    } else if (basename(commonDir).toLowerCase() === ".git") {
+      const candidateMainRoot = dirname(commonDir);
+      if (await pathExists(join(candidateMainRoot, ".git"))) {
+        mainEntry = await readOneEntry(candidateMainRoot, commonDir, true, false);
+      }
+    }
+    const mainInTmp = mainEntry ? isInsideDir(mainEntry.canonPath, canonTmpDir) : false;
+
+    const worktreesDir = join(commonDir, "worktrees");
+    let dirEntries = [];
+    try {
+      dirEntries = (await readdir(worktreesDir, { withFileTypes: true }))
+        .filter((item) => item.isDirectory())
+        .slice(0, MAX_WORKTREES);
+    } catch {
+      dirEntries = [];
+    }
+
+    const linkedRaw = await Promise.all(
+      dirEntries.map(async (item) => {
+        const wtGitDir = join(worktreesDir, item.name);
+        const wtRoot = await readWorktreeRootFromGitdir(wtGitDir);
+        if (!wtRoot) return null;
+        const canonWtRoot = await normalizeCanonicalPath(wtRoot);
+        const isTemp = !mainInTmp && isInsideDir(canonWtRoot, canonTmpDir);
+        return readOneEntry(wtRoot, wtGitDir, false, isTemp);
+      }),
+    );
+
+    const linkedWorktrees = linkedRaw.filter(Boolean).sort((a, b) => {
+      const rank = (w) => (w.branch !== null ? (w.isTemp ? 1 : 0) : 2);
+      return (
+        rank(a) - rank(b) ||
+        b.activityMs - a.activityMs ||
+        (a.branch ?? a.name).localeCompare(b.branch ?? b.name)
+      );
+    });
+
+    const allWorktrees = mainEntry ? [mainEntry, ...linkedWorktrees] : linkedWorktrees;
+    const namedNonTempCount = linkedWorktrees.filter((w) => w.branch !== null && !w.isTemp).length;
+    const namedLinkedWorktreeCount =
+      namedNonTempCount > 0
+        ? namedNonTempCount
+        : linkedWorktrees.filter((w) => w.branch !== null).length;
+    const worktreesStamp = await fileStamp(worktreesDir);
+
+    return {
+      mainEntry,
+      linkedWorktrees,
+      allWorktrees,
+      namedLinkedWorktreeCount,
+      canonCommonDir,
+      worktreesStamp,
+    };
+  }
+
+  async #resolveTargetWorktree(sessionLayout, scan, { followActiveWorktree, targetCwd }) {
+    if (targetCwd === "__main__") {
+      return { targetLayout: sessionLayout, autoFollowedWorktree: false, pinnedWorktree: true };
+    }
+    if (targetCwd) {
+      const canonTarget = await normalizeCanonicalPath(targetCwd);
+      const matched = scan.allWorktrees.find((w) => w.canonPath === canonTarget);
+      if (matched) {
+        if (matched.canonGitDir === sessionLayout.canonGitDir) {
+          return { targetLayout: sessionLayout, autoFollowedWorktree: false, pinnedWorktree: true };
+        }
+        return {
+          targetLayout: {
+            root: matched.path,
+            gitDir: matched.gitDir,
+            commonDir: sessionLayout.commonDir,
+            canonGitDir: matched.canonGitDir,
+            isWorktree: !matched.isMain,
+            relativeCwd: null,
+          },
+          autoFollowedWorktree: false,
+          pinnedWorktree: true,
+        };
+      }
+    }
+
+    // Auto-follow a linked worktree when the session is in the main repo and a real named-branch
+    // worktree has strictly newer Git activity than the main working tree.
+    if (followActiveWorktree && !sessionLayout.isWorktree && scan.linkedWorktrees.length > 0) {
+      const mainActivityMs = scan.mainEntry?.activityMs ?? 0;
+      const mainBranch = scan.mainEntry?.branch ?? null;
+      const now = Date.now();
+      let best = null;
+      for (const wt of scan.linkedWorktrees) {
+        if (wt.isTemp || wt.branch === null || wt.branch === mainBranch) continue;
+        if (wt.activityMs <= mainActivityMs + ACTIVE_WORKTREE_MIN_LEAD_MS) continue;
+        if (now - wt.activityMs > ACTIVE_WORKTREE_WINDOW_MS) continue;
+        if (!best || wt.activityMs > best.activityMs) best = wt;
+      }
+      if (best) {
+        return {
+          targetLayout: {
+            root: best.path,
+            gitDir: best.gitDir,
+            commonDir: sessionLayout.commonDir,
+            canonGitDir: best.canonGitDir,
+            isWorktree: true,
+            relativeCwd: null,
+          },
+          autoFollowedWorktree: true,
+          pinnedWorktree: false,
+        };
+      }
+    }
+
+    return { targetLayout: sessionLayout, autoFollowedWorktree: false, pinnedWorktree: false };
+  }
+
+  #formatWorktreesPayload(scan, targetLayout) {
+    return scan.allWorktrees.slice(0, MAX_RETURNED_WORKTREES).map((w) => ({
+      path: w.path,
+      name: w.name,
+      branch: w.branch,
+      head: w.head ? w.head.slice(0, 10) : null,
+      operation: w.operation,
+      isMain: w.isMain,
+      isTemp: w.isTemp,
+      locked: w.locked,
+      active: w.canonGitDir === targetLayout.canonGitDir,
+    }));
+  }
+
+  #buildWorktreeFingerprint(scan, targetLayout, autoFollowedWorktree) {
+    const items = scan.allWorktrees
+      .slice(0, MAX_RETURNED_WORKTREES)
+      .map(
+        (w) =>
+          `${w.canonGitDir}:${w.branch ?? w.head ?? ""}:${w.operation ?? ""}:${Math.floor(w.activityMs / 1_000)}`,
+      )
+      .join(",");
+    return `${targetLayout.canonGitDir}|${autoFollowedWorktree ? "1" : "0"}|${scan.namedLinkedWorktreeCount}|${items}`;
+  }
+
+  /**
+   * Lightweight branch/HEAD/operation/worktrees probe spawning ZERO git processes in steady state.
+   * Detects `git checkout`, `git switch`, `git commit`, `git merge`, and `git worktree add/checkout`
    * within ~2 seconds even when full `git status` is backed off on a large Windows repo.
    */
-  async readHead(cwd) {
+  async readHead(cwd, options = {}) {
     if (this.#disposed) return { state: "unavailable", reason: "git-failed" };
     let directory;
     try {
@@ -633,18 +867,33 @@ export class WorkspaceGitStatusReader {
     } catch {
       return { state: "unavailable", reason: "no-directory" };
     }
+    const followActiveWorktree = options?.followActiveWorktree !== false;
+    const targetCwd =
+      typeof options?.targetCwd === "string" && options.targetCwd.length > 0
+        ? options.targetCwd
+        : null;
     try {
-      const layout = await this.#resolveLayout(directory, false);
-      if (!layout) return { state: "not-repository" };
-      const snap = await this.#readHeadFingerprint(layout.gitDir, layout.commonDir);
+      const sessionLayout = await this.#resolveLayout(directory, false);
+      if (!sessionLayout) return { state: "not-repository" };
+      const scan = await this.#scanWorktrees(sessionLayout);
+      const { targetLayout, autoFollowedWorktree, pinnedWorktree } =
+        await this.#resolveTargetWorktree(sessionLayout, scan, { followActiveWorktree, targetCwd });
+      const snap = await this.#readHeadFingerprint(targetLayout.gitDir, targetLayout.commonDir);
+      const wtFp = this.#buildWorktreeFingerprint(scan, targetLayout, autoFollowedWorktree);
       return {
         state: "ready",
+        root: targetLayout.root,
+        sessionRoot: sessionLayout.root,
         branch: snap.branch,
         head: snap.head,
         operation: snap.operation,
-        isWorktree: layout.isWorktree,
+        isWorktree: targetLayout.isWorktree,
+        autoFollowedWorktree,
+        pinnedWorktree,
+        namedLinkedWorktreeCount: scan.namedLinkedWorktreeCount,
+        worktrees: this.#formatWorktreesPayload(scan, targetLayout),
         resolvedByFastHead: snap.fastHead !== null,
-        fingerprint: snap.fingerprint,
+        fingerprint: `${snap.fingerprint}#${wtFp}`,
       };
     } catch (error) {
       if (
@@ -661,44 +910,61 @@ export class WorkspaceGitStatusReader {
     }
   }
 
-  async #inspect(cwd, includeUntracked, forceRefresh, cacheEntry = null) {
+  async #inspect(
+    cwd,
+    { includeUntracked, forceRefresh, followActiveWorktree = true, targetCwd = null },
+    cacheEntry = null,
+  ) {
     const startedAt = performance.now();
     try {
-      const layout = await this.#resolveLayout(cwd, forceRefresh);
-      if (!layout) return { state: "not-repository" };
-      const { root, gitDir, commonDir, canonGitDir, isWorktree, relativeCwd } = layout;
+      const sessionLayout = await this.#resolveLayout(cwd, forceRefresh);
+      if (!sessionLayout) return { state: "not-repository" };
+      const scan = await this.#scanWorktrees(sessionLayout);
+      const { targetLayout, autoFollowedWorktree, pinnedWorktree } =
+        await this.#resolveTargetWorktree(sessionLayout, scan, { followActiveWorktree, targetCwd });
+      const { root, gitDir, commonDir, canonGitDir, isWorktree, relativeCwd } = targetLayout;
+      const gitCwd = targetLayout.canonGitDir === sessionLayout.canonGitDir ? cwd : root;
 
       // Read HEAD/operation/ref/index stamps directly from disk (0 git processes in the common case).
       const [headSnap, configBody] = await Promise.all([
         this.#readHeadFingerprint(gitDir, commonDir),
-        this.#resolveSanitizedConfig(cwd, gitDir, commonDir, forceRefresh),
+        this.#resolveSanitizedConfig(gitCwd, gitDir, commonDir, forceRefresh),
       ]);
-      const { fastHead, operation, headStamp, fingerprint: headFingerprint } = headSnap;
+      const { fastHead, operation, headStamp } = headSnap;
+      const wtFp = this.#buildWorktreeFingerprint(scan, targetLayout, autoFollowedWorktree);
+      const headFingerprint = `${headSnap.fingerprint}#${wtFp}`;
       if (cacheEntry) {
         cacheEntry.gitDir = gitDir;
-        cacheEntry.headSig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}`;
+        cacheEntry.commonDir = commonDir;
+        cacheEntry.headSig = `${fastHead?.kind ?? "fallback"}:${fastHead?.branch ?? fastHead?.head ?? ""}:${headStamp}:${scan.worktreesStamp}`;
       }
 
       let branch;
       let refInfo;
       if (fastHead?.kind === "branch") {
         branch = fastHead.branch;
-        refInfo = await this.#resolveBranchRefInfo(cwd, gitDir, commonDir, branch, forceRefresh);
+        refInfo = await this.#resolveBranchRefInfo(gitCwd, gitDir, commonDir, branch, forceRefresh);
       } else if (fastHead?.kind === "detached") {
         branch = null;
         refInfo = { head: fastHead.head, upstream: null, ahead: null, behind: null };
       } else {
         // Fallback for unusual HEAD formats.
-        branch = await this.#runGit(["-C", cwd, "symbolic-ref", "--quiet", "--short", "HEAD"])
+        branch = await this.#runGit(["-C", gitCwd, "symbolic-ref", "--quiet", "--short", "HEAD"])
           .then(({ stdout }) => stdout.replace(/[\r\n]+$/u, "") || null)
           .catch((error) => {
             if (exitCode(error) === 1) return null;
             throw error;
           });
         if (branch !== null) {
-          refInfo = await this.#resolveBranchRefInfo(cwd, gitDir, commonDir, branch, forceRefresh);
+          refInfo = await this.#resolveBranchRefInfo(
+            gitCwd,
+            gitDir,
+            commonDir,
+            branch,
+            forceRefresh,
+          );
         } else {
-          const head = await this.#runGit(["-C", cwd, "rev-parse", "--verify", "--quiet", "HEAD"])
+          const head = await this.#runGit(["-C", gitCwd, "rev-parse", "--verify", "--quiet", "HEAD"])
             .then(({ stdout }) => stdout.replace(/[\r\n]+$/u, "") || null)
             .catch((error) => {
               if (exitCode(error) === 1) return null;
@@ -725,6 +991,7 @@ export class WorkspaceGitStatusReader {
       return {
         state: "ready",
         root,
+        sessionRoot: sessionLayout.root,
         relativeCwd,
         branch,
         head: refInfo.head,
@@ -732,6 +999,10 @@ export class WorkspaceGitStatusReader {
         ahead: refInfo.ahead,
         behind: refInfo.behind,
         isWorktree,
+        autoFollowedWorktree,
+        pinnedWorktree,
+        namedLinkedWorktreeCount: scan.namedLinkedWorktreeCount,
+        worktrees: this.#formatWorktreesPayload(scan, targetLayout),
         operation,
         includeUntracked,
         durationMs,
@@ -874,19 +1145,49 @@ export async function activate(ctx) {
       params && typeof params === "object" && typeof params.includeUntracked === "boolean"
         ? params.includeUntracked
         : true;
+    const followActiveWorktree =
+      params && typeof params === "object" && typeof params.followActiveWorktree === "boolean"
+        ? params.followActiveWorktree
+        : true;
+    const targetCwd =
+      params && typeof params === "object" && typeof params.targetCwd === "string"
+        ? params.targetCwd
+        : "";
     if (!cwd || cwd.length > MAX_CWD_LENGTH || cwd.includes("\0")) {
       return { state: "unavailable", reason: "no-directory" };
     }
-    return reader.read(cwd, { forceRefresh, includeUntracked });
+    if (targetCwd.length > MAX_CWD_LENGTH || targetCwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    return reader.read(cwd, {
+      forceRefresh,
+      includeUntracked,
+      followActiveWorktree,
+      targetCwd: targetCwd || null,
+    });
   });
 
   ctx.handle("gitHead", async (params) => {
     const cwd =
       params && typeof params === "object" && typeof params.cwd === "string" ? params.cwd : "";
+    const followActiveWorktree =
+      params && typeof params === "object" && typeof params.followActiveWorktree === "boolean"
+        ? params.followActiveWorktree
+        : true;
+    const targetCwd =
+      params && typeof params === "object" && typeof params.targetCwd === "string"
+        ? params.targetCwd
+        : "";
     if (!cwd || cwd.length > MAX_CWD_LENGTH || cwd.includes("\0")) {
       return { state: "unavailable", reason: "no-directory" };
     }
-    return reader.readHead(cwd);
+    if (targetCwd.length > MAX_CWD_LENGTH || targetCwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    return reader.readHead(cwd, {
+      followActiveWorktree,
+      targetCwd: targetCwd || null,
+    });
   });
 
   return () => reader.dispose();

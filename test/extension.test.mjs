@@ -46,7 +46,7 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "git-branch-status");
-  assert.equal(manifest.version, "0.3.1");
+  assert.equal(manifest.version, "0.3.2");
   assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
@@ -56,10 +56,10 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   assert.equal(manifest.web.style, "web/style.css");
   assert.equal(manifest.backend.entry, "backend/index.mjs");
   assert.notEqual(manifest.web.entry, manifest.backend.entry);
-  assert.ok(Array.isArray(manifest.settingsSchema) && manifest.settingsSchema.length === 3);
+  assert.ok(Array.isArray(manifest.settingsSchema) && manifest.settingsSchema.length === 4);
   assert.deepEqual(
     manifest.settingsSchema.map((f) => f.key),
-    ["pollIntervalSec", "showAheadBehindInPill", "includeUntracked"],
+    ["pollIntervalSec", "showAheadBehindInPill", "includeUntracked", "followActiveWorktree"],
   );
   assert.ok(existsSync(join(EXT_ROOT, manifest.icon)), "icon file must exist");
   const iconBytes = readFileSync(join(EXT_ROOT, manifest.icon));
@@ -214,6 +214,15 @@ test("backend reads files list, worktree, subdir, includeUntracked, operation, u
   assert.equal(wtStatus.branch, "feature/wt");
   assert.equal(wtStatus.root.replaceAll("\\", "/").endsWith("/wt"), true);
 
+  // When main repo stays on main, creating a linked worktree makes auto-follow switch to it;
+  // disabling followActiveWorktree or pinning "__main__" inspects main again.
+  const mainWithWt = await invoke({ cwd: root, forceRefresh: true, followActiveWorktree: false });
+  assert.equal(mainWithWt.state, "ready");
+  assert.equal(mainWithWt.branch, "main");
+  assert.equal(mainWithWt.isWorktree, false);
+  assert.equal(mainWithWt.namedLinkedWorktreeCount, 1);
+  assert.equal(mainWithWt.worktrees.length, 2);
+
   git("reset", "--hard");
   rmSync(join(root, "untracked.txt"), { force: true });
   git("branch", "tracking");
@@ -225,7 +234,7 @@ test("backend reads files list, worktree, subdir, includeUntracked, operation, u
   writeFileSync(join(root, "tracked file.txt"), "main\n");
   git("commit", "-am", "main");
 
-  const ahead = await invoke({ cwd: root, forceRefresh: true });
+  const ahead = await invoke({ cwd: root, forceRefresh: true, followActiveWorktree: false });
   assert.equal(ahead.state, "ready");
   assert.equal(ahead.upstream, "tracking");
   assert.equal(ahead.ahead, 1);
@@ -236,14 +245,14 @@ test("backend reads files list, worktree, subdir, includeUntracked, operation, u
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   git("branch", "--set-upstream-to=origin/main");
   git("update-ref", "-d", "refs/remotes/origin/main");
-  const gone = await invoke({ cwd: root, forceRefresh: true });
+  const gone = await invoke({ cwd: root, forceRefresh: true, followActiveWorktree: false });
   assert.equal(gone.state, "ready");
   assert.equal(gone.upstream, "origin/main");
   assert.equal(gone.ahead, null);
   assert.equal(gone.behind, null);
 
   assert.throws(() => git("merge", "feature-conflict"));
-  const conflict = await invoke({ cwd: root, forceRefresh: true });
+  const conflict = await invoke({ cwd: root, forceRefresh: true, followActiveWorktree: false });
   assert.equal(conflict.state, "ready");
   assert.equal(conflict.operation, "merge");
   assert.equal(conflict.conflicted, 1);
@@ -739,6 +748,17 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     assert.ok(pill);
     assert.match(pill.textContent, /dev/);
 
+    // Switching to an unknown/missing session clears the stale pill immediately instead of staying stuck on `dev`.
+    document
+      .querySelector("[data-conversation-session]")
+      .setAttribute("data-conversation-session", "missing-session");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      document.querySelector(".cx-git-ext-pill"),
+      null,
+      "Compat mode must clear previous session pill when switching to a session whose lookup returns empty",
+    );
+
     controller.abort();
     dispose?.();
     assert.equal(document.querySelector('[data-cx-web-ext-mount="git-branch-status"]'), null);
@@ -751,6 +771,261 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     });
     globalThis.MutationObserver = prevMutationObserver;
     globalThis.fetch = prevFetch;
+    dom.window.close();
+  }
+});
+
+test("backend auto-follows newly active linked worktree, respects manual pin, and returns to main after merge (0 extra spawns in readHead)", async (t) => {
+  const { root, git } = createRepoFixture(t);
+  writeFileSync(join(root, "app.txt"), "v1\n");
+  git("add", ".");
+  git("commit", "-m", "init");
+
+  const reader = new WorkspaceGitStatusReader();
+  t.after(() => reader.dispose());
+
+  // Initial main read.
+  const initial = await reader.read(root);
+  assert.equal(initial.state, "ready");
+  assert.equal(initial.branch, "main");
+  assert.equal(initial.isWorktree, false);
+  assert.equal(initial.autoFollowedWorktree, false);
+  assert.equal(initial.namedLinkedWorktreeCount, 0);
+
+  // Wait >80ms so the worktree's mtime strictly leads main's commit mtime.
+  await new Promise((r) => setTimeout(r, 120));
+  const wtBase = mkdtempSync(join(tmpdir(), "codexhost-git-ext-autofollow-"));
+  t.after(() => rmSync(wtBase, { recursive: true, force: true }));
+  const wtDir = join(wtBase, "Epeius-render-pipeline");
+  git("worktree", "add", "-b", "feat/linux-deploy-kit", wtDir);
+  writeFileSync(join(wtDir, "deploy.txt"), "new feature\n");
+
+  // Zero-spawn readHead() immediately detects the newly active linked worktree!
+  const spawnsBeforeHead = reader.gitSpawnCount;
+  const headSnap = await reader.readHead(root, { followActiveWorktree: true });
+  assert.equal(reader.gitSpawnCount, spawnsBeforeHead, "readHead() must spawn ZERO git processes");
+  assert.equal(headSnap.state, "ready");
+  assert.equal(headSnap.branch, "feat/linux-deploy-kit");
+  assert.equal(headSnap.isWorktree, true);
+  assert.equal(headSnap.autoFollowedWorktree, true);
+  assert.equal(headSnap.namedLinkedWorktreeCount, 1);
+
+  // Full read() on main session automatically inspects the active worktree's branch & changed files.
+  const followed = await reader.read(root, { followActiveWorktree: true });
+  assert.equal(followed.state, "ready");
+  assert.equal(followed.branch, "feat/linux-deploy-kit");
+  assert.equal(followed.isWorktree, true);
+  assert.equal(followed.autoFollowedWorktree, true);
+  assert.equal(followed.changedFiles, 1);
+  assert.deepEqual(followed.files, [{ path: "deploy.txt", code: "?", kind: "untracked" }]);
+  assert.equal(followed.worktrees.length, 2);
+  assert.equal(followed.worktrees.find((w) => w.active)?.branch, "feat/linux-deploy-kit");
+
+  // Manual pin to "__main__" stays on main even while worktree is newer.
+  const pinnedMain = await reader.read(root, {
+    followActiveWorktree: true,
+    targetCwd: "__main__",
+    forceRefresh: true,
+  });
+  assert.equal(pinnedMain.branch, "main");
+  assert.equal(pinnedMain.isWorktree, false);
+  assert.equal(pinnedMain.pinnedWorktree, true);
+  assert.equal(pinnedMain.namedLinkedWorktreeCount, 1);
+
+  // Commit in worktree, then fast-forward merge into main -> main becomes newer and auto-follow returns to main!
+  execFileSync("git", ["-C", wtDir, "add", "."], {
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: NULL_DEVICE },
+  });
+  execFileSync("git", ["-C", wtDir, "commit", "-m", "feat deploy"], {
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: NULL_DEVICE },
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  git("merge", "--ff-only", "feat/linux-deploy-kit");
+
+  const afterMerge = await reader.read(root, { followActiveWorktree: true, forceRefresh: true });
+  assert.equal(afterMerge.branch, "main");
+  assert.equal(afterMerge.isWorktree, false);
+  assert.equal(afterMerge.autoFollowedWorktree, false);
+  assert.equal(afterMerge.namedLinkedWorktreeCount, 1);
+
+  // Manual pin to the linked worktree path still lets user inspect it on demand!
+  const pinnedWt = await reader.read(root, {
+    followActiveWorktree: true,
+    targetCwd: wtDir,
+    forceRefresh: true,
+  });
+  assert.equal(pinnedWt.branch, "feat/linux-deploy-kit");
+  assert.equal(pinnedWt.isWorktree, true);
+  assert.equal(pinnedWt.pinnedWorktree, true);
+});
+
+test("web frontend displays +N WT badge and lets user switch between main and linked worktrees in popover", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><body><div data-cx-region="app"><main data-cx-region="conversation"><div data-cx-region="composer-dock"><span id="meter"></span></div></main></div></body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: dom.window.navigator,
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  try {
+    const controller = new AbortController();
+    const statusRequests = [];
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          const parent =
+            target === "composer-dock"
+              ? document.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]')
+              : null;
+          if (!parent) return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") parent.prepend(container);
+          else parent.append(container);
+          return { container, dispose: () => container.remove() };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: {
+        get: async () => ({
+          pollIntervalSec: "0",
+          showAheadBehindInPill: true,
+          includeUntracked: true,
+          followActiveWorktree: true,
+        }),
+        set: async (v) => v,
+        onChange: () => () => {},
+      },
+      backend: {
+        async invoke(method, params) {
+          if (method !== "gitStatus") return { state: "unavailable", reason: "git-failed" };
+          statusRequests.push(params);
+          const viewingWt = params.targetCwd === "/repo/Epeius-render-pipeline";
+          return {
+            state: "ready",
+            root: viewingWt ? "/repo/Epeius-render-pipeline" : "/repo/Epeius",
+            sessionRoot: "/repo/Epeius",
+            relativeCwd: null,
+            branch: viewingWt ? "feat/linux-deploy-kit" : "main",
+            head: "e6cb4514e558",
+            upstream: null,
+            ahead: null,
+            behind: null,
+            isWorktree: viewingWt,
+            autoFollowedWorktree: false,
+            pinnedWorktree: Boolean(params.targetCwd),
+            namedLinkedWorktreeCount: 2,
+            worktrees: [
+              {
+                path: "/repo/Epeius",
+                name: "Epeius",
+                branch: "main",
+                head: null,
+                operation: null,
+                isMain: true,
+                isTemp: false,
+                locked: false,
+                active: !viewingWt,
+              },
+              {
+                path: "/repo/Epeius-render-pipeline",
+                name: "Epeius-render-pipeline",
+                branch: "feat/linux-deploy-kit",
+                head: null,
+                operation: null,
+                isMain: false,
+                isTemp: false,
+                locked: false,
+                active: viewingWt,
+              },
+            ],
+            operation: null,
+            includeUntracked: true,
+            durationMs: 25,
+            headFingerprint: viewingWt ? "wt" : "main",
+            changedFiles: viewingWt ? 1 : 0,
+            staged: 0,
+            unstaged: viewingWt ? 1 : 0,
+            untracked: 0,
+            conflicted: 0,
+            files: viewingWt ? [{ path: "deploy.sh", code: "M", kind: "unstaged" }] : [],
+            filesTruncated: 0,
+            checkedAt: "2026-11-28T13:30:00.000Z",
+          };
+        },
+      },
+      session: {
+        getActive: () => ({
+          id: "s-epeius",
+          title: "Epeius",
+          cwd: "/repo/Epeius",
+          workspaceId: "ws-1",
+          isBlank: false,
+          isRemote: false,
+          running: false,
+        }),
+        onChange: () => () => {},
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    await new Promise((r) => setTimeout(r, 30));
+
+    let pill = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pill);
+    assert.match(pill.textContent, /main/);
+    assert.match(pill.textContent, /\+2 WT/);
+
+    // Open popover, verify Worktrees switcher lists both main and feat/linux-deploy-kit, click to switch!
+    pill.click();
+    const wtButtons = document.querySelectorAll(".cx-git-ext-wt-btn");
+    assert.equal(wtButtons.length, 2);
+    assert.match(wtButtons[1].textContent, /feat\/linux-deploy-kit/);
+    wtButtons[1].click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    pill = document.querySelector(".cx-git-ext-pill");
+    assert.match(pill.textContent, /feat\/linux-deploy-kit/);
+    assert.match(pill.textContent, /WT/);
+    assert.match(pill.textContent, /● 1/);
+    assert.equal(statusRequests.at(-1).targetCwd, "/repo/Epeius-render-pipeline");
+
+    // Clicking "恢复自动" clears manual pin and returns to auto mode.
+    const autoBtn = document.querySelector(".cx-git-ext-wt-auto-btn");
+    assert.ok(autoBtn, "Pinned worktree should offer Auto reset button");
+    autoBtn.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(statusRequests.at(-1).targetCwd, undefined);
+    assert.match(document.querySelector(".cx-git-ext-pill").textContent, /main/);
+
+    controller.abort();
+    dispose?.();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
     dom.window.close();
   }
 });

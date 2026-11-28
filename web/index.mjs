@@ -2,6 +2,7 @@ const DEFAULT_SETTINGS = {
   pollIntervalSec: "10",
   showAheadBehindInPill: true,
   includeUntracked: true,
+  followActiveWorktree: true,
 };
 const VALID_POLL_OPTIONS = new Set(["5", "10", "30", "0"]);
 const DOM_OBSERVER_THROTTLE_MS = 80;
@@ -49,6 +50,14 @@ const COPY = {
     copy: "Copy",
     copied: "Copied",
     worktree: "Worktree",
+    mainWorktree: "Main",
+    autoFollowed: "Auto-followed",
+    resetAuto: "Auto",
+    locked: "Locked",
+    tempWorktree: "Temp",
+    worktreesHeading: (n) => `Worktrees (${n})`,
+    linkedWorktreesTip: (n, names) =>
+      names.length > 0 ? `${n} linked worktree${n === 1 ? "" : "s"}: ${names.join(", ")}` : `${n} linked worktrees`,
     ops: {
       rebase: "REBASING",
       merge: "MERGING",
@@ -89,6 +98,14 @@ const COPY = {
     copy: "复制",
     copied: "已复制",
     worktree: "Worktree",
+    mainWorktree: "主工作区",
+    autoFollowed: "自动跟随",
+    resetAuto: "恢复自动",
+    locked: "已锁定",
+    tempWorktree: "临时",
+    worktreesHeading: (n) => `关联 Worktree（${n}）`,
+    linkedWorktreesTip: (n, names) =>
+      names.length > 0 ? `${n} 个关联 Worktree：${names.join("、")}` : `${n} 个关联 Worktree`,
     ops: {
       rebase: "REBASING",
       merge: "MERGING",
@@ -121,6 +138,10 @@ function normalizeSettings(raw) {
       typeof obj.includeUntracked === "boolean"
         ? obj.includeUntracked
         : DEFAULT_SETTINGS.includeUntracked,
+    followActiveWorktree:
+      typeof obj.followActiveWorktree === "boolean"
+        ? obj.followActiveWorktree
+        : DEFAULT_SETTINGS.followActiveWorktree,
   };
 }
 
@@ -254,6 +275,8 @@ function computePillFingerprint(status, settings, copy) {
     status.reason ?? "",
     label,
     Boolean(ready?.isWorktree),
+    Boolean(ready?.autoFollowedWorktree),
+    ready?.namedLinkedWorktreeCount ?? 0,
     opText,
     syncText,
     ready?.changedFiles ?? 0,
@@ -261,7 +284,7 @@ function computePillFingerprint(status, settings, copy) {
   ]);
 }
 
-function computePopoverFingerprint(status, copy) {
+function computePopoverFingerprint(status, copy, pinnedWorktreeTarget) {
   const ready = status.state === "ready" ? status : null;
   return JSON.stringify([
     copy.lang,
@@ -275,6 +298,9 @@ function computePopoverFingerprint(status, copy) {
     ready?.ahead ?? null,
     ready?.behind ?? null,
     Boolean(ready?.isWorktree),
+    Boolean(ready?.autoFollowedWorktree),
+    Boolean(ready?.pinnedWorktree),
+    pinnedWorktreeTarget ?? "",
     ready?.operation ?? "",
     ready?.includeUntracked !== false,
     (ready?.durationMs ?? 0) >= SLOW_WARNING_MS,
@@ -285,6 +311,7 @@ function computePopoverFingerprint(status, copy) {
     ready?.conflicted ?? 0,
     ready?.filesTruncated ?? 0,
     Array.isArray(ready?.files) ? ready.files : [],
+    Array.isArray(ready?.worktrees) ? ready.worktrees : [],
   ]);
 }
 
@@ -470,7 +497,10 @@ function createCompatSessionSource(signal) {
     try {
       const summary = await fetchSessionSummaryCompat(sessionId);
       if (stopped || signal.aborted || token !== lookupToken || sessionId !== lastSessionId) return;
-      if (!summary) return;
+      if (!summary) {
+        emit(null);
+        return;
+      }
       const isRemote = summary?.projections?.values?.remoteHost != null;
       const cwd = typeof summary.cwd === "string" && summary.cwd.length > 0 ? summary.cwd : null;
       const resolved = {
@@ -509,6 +539,8 @@ function createCompatSessionSource(signal) {
       if (cached && cached.cwd) {
         emit(cached);
       } else {
+        // Clear previous session immediately so a slow or failed lookup never leaves a stale branch pill behind.
+        emit(null);
         void resolveForId(nextId, true);
       }
     } else if (nextId && forceLookup && inFlightSessionId !== nextId) {
@@ -560,6 +592,7 @@ export function activate(api) {
   let lastPillKey = null;
   let lastPopoverKey = null;
   let lastHeadFingerprint = null;
+  let pinnedWorktreeTarget = null; // null = auto, "__main__" = session repo, or worktree root path
   let pollTimer = null;
   let headProbeTimer = null;
   let headProbeInFlight = false;
@@ -717,7 +750,7 @@ export function activate(api) {
     }
     const copy = getCopy();
     const status = statusState.value;
-    const nextKey = computePopoverFingerprint(status, copy);
+    const nextKey = computePopoverFingerprint(status, copy, pinnedWorktreeTarget);
 
     // Fast path: popover body unchanged; update only timestamp & busy state in place to keep scroll & focus intact.
     if (popoverEl && popoverEl.isConnected && nextKey === lastPopoverKey) {
@@ -753,8 +786,12 @@ export function activate(api) {
       badges.className = "cx-git-ext-header-badges";
       if (ready.isWorktree) {
         const wt = document.createElement("span");
-        wt.className = "cx-git-ext-badge cx-git-ext-badge--wt";
-        wt.textContent = copy.worktree;
+        wt.className = ready.autoFollowedWorktree
+          ? "cx-git-ext-badge cx-git-ext-badge--wt-auto"
+          : "cx-git-ext-badge cx-git-ext-badge--wt";
+        wt.textContent = ready.autoFollowedWorktree
+          ? `${copy.worktree} · ${copy.autoFollowed}`
+          : copy.worktree;
         badges.append(wt);
       }
       if (ready.operation) {
@@ -845,6 +882,97 @@ export function activate(api) {
         stats.append(box);
       }
       popoverEl.append(stats);
+
+      const worktrees = Array.isArray(ready.worktrees) ? ready.worktrees : [];
+      if (worktrees.length > 1) {
+        const wtSection = document.createElement("div");
+        wtSection.className = "cx-git-ext-worktrees-section";
+        const wtHeading = document.createElement("div");
+        wtHeading.className = "cx-git-ext-files-heading";
+        const wtHeadingLabel = document.createElement("span");
+        wtHeadingLabel.textContent = copy.worktreesHeading(worktrees.length);
+        wtHeading.append(wtHeadingLabel);
+
+        if (pinnedWorktreeTarget !== null) {
+          const autoBtn = document.createElement("button");
+          autoBtn.type = "button";
+          autoBtn.className = "cx-git-ext-wt-auto-btn";
+          autoBtn.textContent = copy.resetAuto;
+          autoBtn.addEventListener("click", () => {
+            pinnedWorktreeTarget = null;
+            lastHeadFingerprint = null;
+            void fetchStatus({ forceRefresh: true });
+          });
+          wtHeading.append(autoBtn);
+        } else if (ready.autoFollowedWorktree) {
+          const autoTag = document.createElement("span");
+          autoTag.className = "cx-git-ext-wt-auto-tag";
+          autoTag.textContent = copy.autoFollowed;
+          wtHeading.append(autoTag);
+        }
+        wtSection.append(wtHeading);
+
+        const wtList = document.createElement("ul");
+        wtList.className = "cx-git-ext-worktrees";
+        for (const wt of worktrees) {
+          const li = document.createElement("li");
+          li.className = "cx-git-ext-wt-row";
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "cx-git-ext-wt-btn";
+          if (wt.active) {
+            btn.dataset.active = "true";
+            btn.setAttribute("aria-current", "true");
+          }
+          const wtBranchLabel = wt.branch ?? `HEAD · ${(wt.head ?? "").slice(0, 7) || "—"}`;
+          btn.title = `${wtBranchLabel} — ${wt.path}`;
+
+          const mainPart = document.createElement("span");
+          mainPart.className = "cx-git-ext-wt-main";
+          const dot = document.createElement("span");
+          dot.className = "cx-git-ext-wt-dot";
+          const brSpan = document.createElement("span");
+          brSpan.className = "cx-git-ext-wt-branch";
+          brSpan.textContent = wtBranchLabel;
+          mainPart.append(dot, brSpan);
+
+          if (wt.isMain) {
+            const tag = document.createElement("span");
+            tag.className = "cx-git-ext-badge cx-git-ext-badge--wt";
+            tag.textContent = copy.mainWorktree;
+            mainPart.append(tag);
+          } else if (wt.operation) {
+            const opTag = document.createElement("span");
+            opTag.className = "cx-git-ext-badge cx-git-ext-badge--op";
+            opTag.textContent = copy.ops[wt.operation] ?? wt.operation.toUpperCase();
+            mainPart.append(opTag);
+          } else if (wt.isTemp) {
+            const tmpTag = document.createElement("span");
+            tmpTag.className = "cx-git-ext-badge cx-git-ext-badge--wt-more";
+            tmpTag.textContent = copy.tempWorktree;
+            mainPart.append(tmpTag);
+          }
+
+          const dirSpan = document.createElement("span");
+          dirSpan.className = "cx-git-ext-wt-dir";
+          dirSpan.textContent = wt.name;
+          btn.append(mainPart, dirSpan);
+
+          btn.addEventListener("click", () => {
+            const nextTarget = wt.isMain ? "__main__" : wt.path;
+            if (wt.active && pinnedWorktreeTarget === nextTarget) return;
+            pinnedWorktreeTarget = nextTarget;
+            lastHeadFingerprint = null;
+            void fetchStatus({ forceRefresh: true });
+          });
+
+          li.append(btn, createCopyButton(wt.path, copy));
+          wtList.append(li);
+        }
+        wtSection.append(wtList);
+        popoverEl.append(wtSection);
+      }
 
       const files = Array.isArray(ready.files) ? ready.files : [];
       if (files.length > 0) {
@@ -978,7 +1106,19 @@ export function activate(api) {
     const opText = ready?.operation ? (copy.ops[ready.operation] ?? ready.operation.toUpperCase()) : "";
 
     const tooltipParts = [label];
-    if (ready?.isWorktree) tooltipParts.push(copy.worktree);
+    if (ready?.isWorktree) {
+      tooltipParts.push(
+        ready.autoFollowedWorktree ? `${copy.worktree} (${copy.autoFollowed})` : copy.worktree,
+      );
+    } else if (ready && ready.namedLinkedWorktreeCount > 0) {
+      const sampleBranches = Array.isArray(ready.worktrees)
+        ? ready.worktrees
+            .filter((w) => !w.isMain && !w.isTemp && w.branch)
+            .slice(0, 3)
+            .map((w) => w.branch)
+        : [];
+      tooltipParts.push(copy.linkedWorktreesTip(ready.namedLinkedWorktreeCount, sampleBranches));
+    }
     if (opText) tooltipParts.push(opText);
     if (syncText) tooltipParts.push(syncText);
     if (ready && ready.changedFiles > 0) tooltipParts.push(copy.changed(ready.changedFiles));
@@ -1003,9 +1143,16 @@ export function activate(api) {
 
     if (ready?.isWorktree) {
       const wtEl = document.createElement("span");
-      wtEl.className = "cx-git-ext-badge cx-git-ext-badge--wt";
+      wtEl.className = ready.autoFollowedWorktree
+        ? "cx-git-ext-badge cx-git-ext-badge--wt-auto"
+        : "cx-git-ext-badge cx-git-ext-badge--wt";
       wtEl.textContent = "WT";
       button.append(wtEl);
+    } else if (ready && ready.namedLinkedWorktreeCount > 0) {
+      const moreWtEl = document.createElement("span");
+      moreWtEl.className = "cx-git-ext-badge cx-git-ext-badge--wt-more";
+      moreWtEl.textContent = `+${ready.namedLinkedWorktreeCount} WT`;
+      button.append(moreWtEl);
     }
 
     if (opText) {
@@ -1060,7 +1207,11 @@ export function activate(api) {
     const token = requestToken;
     let triggeredFullRefresh = false;
     try {
-      const quick = await api.backend.invoke("gitHead", { cwd: session.cwd });
+      const quick = await api.backend.invoke("gitHead", {
+        cwd: session.cwd,
+        followActiveWorktree: settings.followActiveWorktree,
+        ...(pinnedWorktreeTarget ? { targetCwd: pinnedWorktreeTarget } : {}),
+      });
       if (
         disposed ||
         api.signal.aborted ||
@@ -1083,6 +1234,9 @@ export function activate(api) {
           quick.resolvedByFastHead &&
           (quick.branch !== currentReady.branch ||
             quick.operation !== currentReady.operation ||
+            Boolean(quick.isWorktree) !== Boolean(currentReady.isWorktree) ||
+            Boolean(quick.autoFollowedWorktree) !== Boolean(currentReady.autoFollowedWorktree) ||
+            (quick.namedLinkedWorktreeCount ?? 0) !== (currentReady.namedLinkedWorktreeCount ?? 0) ||
             (quick.branch === null && quick.head && quick.head !== currentReady.head));
         const fingerprintChanged =
           typeof quick.fingerprint === "string" &&
@@ -1093,15 +1247,23 @@ export function activate(api) {
         }
         if (headVisualChanged || fingerprintChanged || !currentReady) {
           if (headVisualChanged && currentReady) {
-            // Reflect branch/operation switch in the pill immediately without waiting for `git status`.
+            // Reflect branch/worktree/operation switch in the pill immediately without waiting for `git status`.
             statusState = {
               sessionId: session.id,
               cwd: session.cwd,
               value: {
                 ...currentReady,
+                ...(quick.root ? { root: quick.root } : {}),
                 branch: quick.branch,
                 ...(quick.head ? { head: quick.head } : {}),
                 operation: quick.operation,
+                isWorktree: Boolean(quick.isWorktree),
+                autoFollowedWorktree: Boolean(quick.autoFollowedWorktree),
+                namedLinkedWorktreeCount:
+                  typeof quick.namedLinkedWorktreeCount === "number"
+                    ? quick.namedLinkedWorktreeCount
+                    : currentReady.namedLinkedWorktreeCount,
+                ...(Array.isArray(quick.worktrees) ? { worktrees: quick.worktrees } : {}),
               },
             };
             render();
@@ -1177,6 +1339,8 @@ export function activate(api) {
         cwd: session.cwd,
         forceRefresh,
         includeUntracked: settings.includeUntracked,
+        followActiveWorktree: settings.followActiveWorktree,
+        ...(pinnedWorktreeTarget ? { targetCwd: pinnedWorktreeTarget } : {}),
       });
       if (disposed || api.signal.aborted || token !== requestToken) return;
       if (result && typeof result === "object") {
@@ -1224,7 +1388,11 @@ export function activate(api) {
       scheduleNextPoll();
       scheduleNextHeadProbe();
     }
-    if (previous.includeUntracked !== next.includeUntracked) {
+    if (
+      previous.includeUntracked !== next.includeUntracked ||
+      previous.followActiveWorktree !== next.followActiveWorktree
+    ) {
+      lastHeadFingerprint = null;
       void fetchStatus({ forceRefresh: true });
     } else if (previous.showAheadBehindInPill !== next.showAheadBehindInPill) {
       render();
@@ -1245,6 +1413,7 @@ export function activate(api) {
       lastDurationMs = 0;
       consecutiveTimeouts = 0;
       lastHeadFingerprint = null;
+      pinnedWorktreeTarget = null;
       clearPollTimer();
       clearHeadProbeTimer();
       closePopover(false);

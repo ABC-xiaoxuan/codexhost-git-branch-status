@@ -5,7 +5,7 @@
     "en": "Git Branch Status",
     "zh-CN": "Git 分支状态"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": {
     "en": "Show live read-only Git branch, sync status, and changed files below the Web composer",
     "zh-CN": "在 Web 输入框下方实时展示只读 Git 分支、同步状态与变更文件清单"
@@ -61,6 +61,19 @@
       "description": {
         "en": "Disable in huge monorepos to skip scanning untracked files for faster status checks.",
         "zh-CN": "在超大 monorepo 中关闭此项可跳过未跟踪文件扫描以降低磁盘 I/O。"
+      },
+      "default": true
+    },
+    {
+      "key": "followActiveWorktree",
+      "type": "boolean",
+      "label": {
+        "en": "Auto-follow active linked worktree",
+        "zh-CN": "自动跟随活跃的关联 Worktree"
+      },
+      "description": {
+        "en": "When a session runs in the main repo directory, automatically switch to a linked worktree branch when it has newer local Git activity.",
+        "zh-CN": "当会话位于主仓库目录时，若同仓库的关联 worktree 特性分支有更新的本地 Git 活动，自动切换展示该分支。"
       },
       "default": true
     }
