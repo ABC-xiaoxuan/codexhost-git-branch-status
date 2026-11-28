@@ -1,0 +1,414 @@
+[data-cx-web-ext-mount="git-branch-status"] {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(360px, 44vw);
+  order: -2;
+}
+
+.cx-git-ext-anchor {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+.cx-git-ext-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 8px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  line-height: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.cx-git-ext-pill svg,
+.cx-git-ext-badge,
+.cx-git-ext-sync,
+.cx-git-ext-changes {
+  flex-shrink: 0;
+}
+
+.cx-git-ext-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cx-git-ext-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  letter-spacing: 0.02em;
+}
+
+.cx-git-ext-badge--wt {
+  background: color-mix(in srgb, var(--dsw-alias-label-secondary, #6b7280) 14%, transparent);
+  color: var(--dsw-alias-label-secondary, #4b5563);
+}
+
+.cx-git-ext-badge--op {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.cx-git-ext-badge--conflict {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
+}
+
+.cx-git-ext-sync {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  opacity: 0.9;
+}
+
+.cx-git-ext-changes--conflict {
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.cx-git-ext-pill:focus-visible,
+.cx-git-ext-pill[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+  color: var(--dsw-alias-label-secondary, #374151);
+  outline: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cx-git-ext-pill:hover {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+    color: var(--dsw-alias-label-secondary, #374151);
+  }
+}
+
+.cx-git-ext-panel {
+  position: fixed;
+  z-index: 1100;
+  box-sizing: border-box;
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 24px));
+  overflow: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-specific-menu, #ffffff);
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0, 0, 0, 0.18));
+  color: var(--dsw-alias-label-secondary, #374151);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: default;
+}
+
+.cx-git-ext-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cx-git-ext-title {
+  color: var(--dsw-alias-label-primary, #111827);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.cx-git-ext-header-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.cx-git-ext-panel dl {
+  margin: 6px 0 8px;
+}
+
+.cx-git-ext-panel dl > div {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  margin: 4px 0;
+}
+
+.cx-git-ext-panel dt {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+
+.cx-git-ext-panel dd {
+  margin: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+  text-align: right;
+}
+
+.cx-git-ext-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.cx-git-ext-value--mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
+
+.cx-git-ext-copy {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  cursor: pointer;
+}
+
+.cx-git-ext-copy:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+  color: var(--dsw-alias-label-primary, #111827);
+}
+
+.cx-git-ext-copy[data-copied="true"] {
+  color: #16a34a;
+}
+
+.cx-git-ext-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 10px 0 8px;
+}
+
+.cx-git-ext-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 4px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #111827) 4%, transparent);
+}
+
+.cx-git-ext-stat-num {
+  color: var(--dsw-alias-label-primary, #111827);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 17px;
+}
+
+.cx-git-ext-stat-label {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.cx-git-ext-stat--conflict .cx-git-ext-stat-num {
+  color: #dc2626;
+}
+
+.cx-git-ext-files-section {
+  margin: 8px 0;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+  padding-top: 8px;
+}
+
+.cx-git-ext-files-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.cx-git-ext-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 156px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cx-git-ext-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.cx-git-ext-file:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.08));
+}
+
+.cx-git-ext-file .cx-git-ext-copy {
+  margin-left: auto;
+  opacity: 0.45;
+  transition: opacity 0.12s ease;
+}
+
+.cx-git-ext-file:hover .cx-git-ext-copy,
+.cx-git-ext-file .cx-git-ext-copy:focus-visible,
+.cx-git-ext-file .cx-git-ext-copy[data-copied="true"] {
+  opacity: 1;
+}
+
+.cx-git-ext-hint-warn {
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.cx-git-ext-file-code {
+  flex-shrink: 0;
+  min-width: 18px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 10px;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.cx-git-ext-file-code--staged {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.12);
+}
+
+.cx-git-ext-file-code--unstaged {
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.cx-git-ext-file-code--both {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.13);
+}
+
+.cx-git-ext-file-code--untracked {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.cx-git-ext-file-code--conflicted {
+  color: #dc2626;
+  background: rgba(239, 68, 68, 0.16);
+}
+
+.cx-git-ext-file-path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-secondary, #374151);
+}
+
+.cx-git-ext-more {
+  margin-top: 4px;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font-size: 11px;
+}
+
+.cx-git-ext-panel p {
+  margin: 5px 0;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.cx-git-ext-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+
+.cx-git-ext-checked {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  font-size: 11px;
+}
+
+.cx-git-ext-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #111827);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.cx-git-ext-refresh:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+
+.cx-git-ext-refresh:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+[data-phone] [data-cx-web-ext-mount="git-branch-status"] {
+  max-width: 34vw;
+}
+
+@media (max-width: 560px) {
+  .cx-git-ext-sync {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  [data-cx-web-ext-mount="git-branch-status"] {
+    max-width: 28vw;
+  }
+
+  .cx-git-ext-changes,
+  .cx-git-ext-badge--wt {
+    display: none;
+  }
+}

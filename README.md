@@ -1,0 +1,73 @@
+# Git Branch Status (`git-branch-status`)
+
+CodexHost unified Host extension (`manifestVersion: 2`, `web` + `backend`, zero runtime dependencies) that displays live, read-only Git branch, sync status, operation badges, and changed files below the CH Web composer.
+
+[中文说明](#中文说明)
+
+## Features
+
+- **Live read-only Git pill** in the CH Web composer dock:
+  - Current branch name (or detached `HEAD · <sha>`)
+  - `WT` badge for linked Git worktrees
+  - In-progress operation badge (`REBASING`, `MERGING`, `CHERRY-PICK`, `REVERTING`, `BISECT`, `APPLYING`)
+  - Compact upstream tracking counts (`↑N ↓M`)
+  - Changed file indicator (`● N`, highlighted as `! N` on merge conflicts)
+- **Accessible detail popover**:
+  - Branch, `HEAD` commit, repository root (plus relative subdirectory when inside a nested path), upstream tracking ref, and 4-way stats (staged / unstaged / untracked / conflicted)
+  - Changed files preview (up to 30 entries with status codes, rename targets, and one-click path copy)
+  - One-click copy for branch name, `HEAD` SHA, and repository path
+  - Scan duration (`ms`), slow-repo hints, and manual refresh
+- **Performance-hardened runtime**:
+  - Steady-state polls spawn **only 1 `git status` process** (pure-file `HEAD` parsing, `mtime`-cached layout/config/refs, and persistent per-repo sandboxed `GIT_DIR` under `ctx.dataDir/sandboxes`)
+  - Adaptive backoff on slow/timed-out repositories (`30s` / `60s`) and idle tabs (`60s`), pauses when tab is hidden
+  - Single throttled `MutationObserver` and fingerprint-diffed DOM updates that preserve focus and scroll position
+- **Declarative settings (`settingsSchema`)**:
+  - `pollIntervalSec`: `5s` / `10s` / `30s` / manual only
+  - `showAheadBehindInPill`: toggle compact `↑/↓` counts in the pill
+  - `includeUntracked`: disable in large monorepos to skip untracked file scanning
+- **Bilingual UI**: automatically adapts to English and Simplified Chinese (`en` / `zh-CN`).
+
+## Security Design (`backend/index.mjs`)
+
+`backend/index.mjs` invokes local `git` via `node:child_process` (`execFile`, never `exec`/shell) strictly in read-only mode with defense-in-depth against untrusted repositories:
+
+1. **No shell, no network, no locks**: uses `execFile("git", ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", ...])` with stripped inherited `GIT_*` env vars, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_ALLOW_PROTOCOL=""`, `5s` timeout, `2 MiB` output cap, and concurrency limit (`4`).
+2. **Sandboxed `GIT_DIR` for `git status`**: builds a minimal allowlisted `config` (only safe boolean/enum `core.*` & `extensions.objectformat` settings) inside a persistent sandbox directory, passing `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` (`NUL` on Windows), `GIT_ATTR_NOSYSTEM=1`, and `--ignore-submodules=dirty`. Repository `filter.*` (including driver names containing `=`), `include.path`, `includeIf`, `.git/info/attributes`, `core.fsmonitor`, hooks, and submodule filters can never execute.
+3. **Pure filesystem checks where possible**: active operations (`rebase`, `merge`, `cherry-pick`, `revert`, `bisect`, `am`) and standard `HEAD` files are read via `fs/promises` without spawning Git.
+
+## Compatibility
+
+- Automatically uses official `WebExtensionApi` `api.session` and the `"composer-dock"` mount region on CodexHost versions that expose them.
+- Automatically falls back to `[data-conversation-session]` + same-origin `POST api/session/list` and `[data-composer-dock]` on CodexHost `v0.27.x` / `v0.28.x` builds.
+
+## Installation
+
+1. Install from the **CodexHost Extension Marketplace**, or download `codexhost-git-branch-status-v0.3.0.zip` from [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases).
+2. In CodexHost Web → **Plugins** (or Desktop → **Settings → Plugins**), import the `.zip` and enable **Git Branch Status**.
+
+## Development
+
+```sh
+npm install
+npm test
+npm run build
+```
+
+---
+
+## 中文说明
+
+**Git 分支状态（`git-branch-status`）** 是面向 CodexHost CH Web 的 `manifestVersion: 2` 统一扩展（`web` + `backend`，零运行时依赖），在输入框下方实时展示当前本地会话的只读 Git 状态。
+
+### 核心功能
+
+- **输入框下方轻量胶囊**：显示当前分支（或分离头 `HEAD · <sha>`）、linked worktree 标识（`WT`）、进行中的 Git 操作状态（`REBASING` / `MERGING` / `CHERRY-PICK` / `REVERTING` / `BISECT` / `APPLYING`）、上游领先/落后计数（`↑N ↓M`）及变更文件数（冲突时红色高亮 `! N`）。
+- **详情浮层与一键复制**：查看分支、提交 SHA、仓库根目录、相对子目录、上游跟踪分支、四项统计（已暂存 / 未暂存 / 未跟踪 / 冲突）与最多 30 条变更文件预览（含重命名路径与单文件路径复制），支持 `Escape` 焦点还原与手动刷新。
+- **性能与省资源优化**：稳态轮询仅启动 **1 次 `git status`**（纯文件读 `HEAD`、`mtime` 缓存仓库布局/配置/引用、持久化沙箱目录），支持大仓库自适应退避、闲置降频与后台标签暂停。
+- **插件设置项**：支持在插件详情页直接配置自动刷新间隔、胶囊是否显示 `↑/↓`、以及是否扫描未跟踪文件。
+- **只读沙箱安全**：后台仅通过 `execFile("git", ...)`（无 shell）在白名单隔离 `GIT_DIR` 中只读查询，彻底阻断恶意仓库的 `filter.*`、`includeIf`、`.git/info/attributes`、`core.fsmonitor` 与子模块 filter 执行，绝不触发网络请求。
+
+### 安装方式
+
+1. 在 CodexHost 插件市场搜索安装，或前往 [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases) 下载 `codexhost-git-branch-status-v0.3.0.zip`。
+2. 在 CH Web「插件」页面导入 `.zip` 并启用 **Git 分支状态**。

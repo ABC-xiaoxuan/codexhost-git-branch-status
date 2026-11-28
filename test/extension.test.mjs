@@ -1,0 +1,727 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  activate as activateBackend,
+  parseGitBranchRef,
+  parseGitStatusEntries,
+  WorkspaceGitStatusReader,
+} from "../backend/index.mjs";
+import { activate as activateWeb } from "../web/index.mjs";
+
+const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
+const EXT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+async function loadJsdom() {
+  try {
+    return await import("jsdom");
+  } catch {
+    return await import("../../codex-host/node_modules/jsdom/lib/api.js");
+  }
+}
+
+function createRepoFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "codexhost-git-ext-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync("git", ["-C", root, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: NULL_DEVICE,
+      },
+    });
+  git("init", "-b", "main");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  return { root, git };
+}
+
+test("manifest.json adheres to CodexHost manifestVersion 2 contract and settingsSchema", () => {
+  const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
+  assert.equal(manifest.manifestVersion, 2);
+  assert.equal(manifest.id, "git-branch-status");
+  assert.equal(manifest.version, "0.3.0");
+  assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
+  assert.equal(typeof manifest.name.en, "string");
+  assert.equal(typeof manifest.name["zh-CN"], "string");
+  assert.equal(typeof manifest.description.en, "string");
+  assert.equal(typeof manifest.description["zh-CN"], "string");
+  assert.equal(manifest.web.entry, "web/index.mjs");
+  assert.equal(manifest.web.style, "web/style.css");
+  assert.equal(manifest.backend.entry, "backend/index.mjs");
+  assert.notEqual(manifest.web.entry, manifest.backend.entry);
+  assert.ok(Array.isArray(manifest.settingsSchema) && manifest.settingsSchema.length === 3);
+  assert.deepEqual(
+    manifest.settingsSchema.map((f) => f.key),
+    ["pollIntervalSec", "showAheadBehindInPill", "includeUntracked"],
+  );
+  assert.ok(existsSync(join(EXT_ROOT, manifest.icon)), "icon file must exist");
+  const iconBytes = readFileSync(join(EXT_ROOT, manifest.icon));
+  assert.deepEqual([...iconBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.ok(iconBytes.length <= 128 * 1024);
+});
+
+test("backend steady-state poll spawns only 1 git process, reuses sandbox, and invalidates on ref/exclude changes", async (t) => {
+  const { root, git } = createRepoFixture(t);
+  const sandboxRoot = mkdtempSync(join(tmpdir(), "codexhost-git-ext-sbx-"));
+  t.after(() => rmSync(sandboxRoot, { recursive: true, force: true }));
+
+  writeFileSync(join(root, "file.txt"), "one\n");
+  git("add", ".");
+  git("commit", "-m", "initial");
+
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reader = new WorkspaceGitStatusReader({ sandboxRoot });
+  t.after(() => reader.dispose());
+
+  // Cold read discovers layout, config, ref, and status (4 git spawns; HEAD read directly from disk).
+  const cold = await reader.read(root);
+  assert.equal(cold.state, "ready");
+  assert.equal(cold.branch, "main");
+  assert.equal(typeof cold.durationMs, "number");
+  assert.ok(reader.gitSpawnCount <= 4, `expected <=4 cold git spawns, got ${reader.gitSpawnCount}`);
+
+  // Expire 2s result cache without changing refs/config: steady-state poll must spawn ONLY 1 git process (`git status`)!
+  t.mock.timers.tick(2_100);
+  writeFileSync(join(root, "file.txt"), "two\n");
+  const beforeSteady = reader.gitSpawnCount;
+  const steady = await reader.read(root);
+  assert.equal(steady.state, "ready");
+  assert.equal(steady.changedFiles, 1);
+  assert.equal(
+    reader.gitSpawnCount - beforeSteady,
+    1,
+    "steady-state poll should spawn only 1 git status process",
+  );
+
+  // Modifying .git/info/exclude must sync into the persistent sandbox immediately.
+  t.mock.timers.tick(2_100);
+  writeFileSync(join(root, "ignored.log"), "secret\n");
+  writeFileSync(join(root, ".git", "info", "exclude"), "*.log\n");
+  const excluded = await reader.read(root);
+  assert.equal(excluded.state, "ready");
+  assert.equal(excluded.untracked, 0, "updated .git/info/exclude must be reflected in reused sandbox");
+
+  // Switching branch invalidates HEAD/ref cache cleanly without forceRefresh.
+  t.mock.timers.tick(2_100);
+  git("checkout", "-b", "feat/fast");
+  const switched = await reader.read(root);
+  assert.equal(switched.state, "ready");
+  assert.equal(switched.branch, "feat/fast");
+});
+
+test("backend reads files list, worktree, subdir, includeUntracked, operation, upstream/gone, and conflicts", async (t) => {
+  const { root, git } = createRepoFixture(t);
+  const dataDir = mkdtempSync(join(tmpdir(), "codexhost-git-ext-data-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const handlers = new Map();
+  const disposeBackend = await activateBackend({
+    extensionId: "git-branch-status",
+    extensionDir: EXT_ROOT,
+    dataDir,
+    readSettings: async () => ({}),
+    writeSettings: async (v) => v,
+    handle: (method, fn) => handlers.set(method, fn),
+  });
+  t.after(() => disposeBackend?.());
+  const invoke = (params) => handlers.get("gitStatus")(params);
+
+  assert.deepEqual(await invoke({}), { state: "unavailable", reason: "no-directory" });
+  assert.deepEqual(await invoke({ cwd: "a\0b" }), { state: "unavailable", reason: "no-directory" });
+
+  let status = await invoke({ cwd: root });
+  assert.equal(status.state, "ready");
+  assert.equal(status.branch, "main");
+  assert.equal(status.head, null);
+  assert.equal(status.isWorktree, false);
+  assert.equal(status.operation, null);
+  assert.deepEqual(status.files, []);
+
+  writeFileSync(join(root, "tracked file.txt"), "one\n");
+  mkdirSync(join(root, "packages", "app"), { recursive: true });
+  git("add", ".");
+  git("commit", "-m", "initial");
+  writeFileSync(join(root, "tracked file.txt"), "two\n");
+  git("add", "tracked file.txt");
+  writeFileSync(join(root, "tracked file.txt"), "three\n");
+  writeFileSync(join(root, "untracked.txt"), "x");
+
+  status = await invoke({ cwd: join(root, "packages", "app"), forceRefresh: true });
+  assert.equal(status.state, "ready");
+  assert.equal(status.relativeCwd, "packages/app");
+  assert.equal(status.changedFiles, 2);
+  assert.equal(status.staged, 1);
+  assert.equal(status.unstaged, 1);
+  assert.equal(status.untracked, 1);
+  assert.equal(status.includeUntracked, true);
+  assert.deepEqual(status.files, [
+    { path: "tracked file.txt", code: "MM", kind: "both" },
+    { path: "untracked.txt", code: "?", kind: "untracked" },
+  ]);
+
+  const noUntracked = await invoke({ cwd: root, includeUntracked: false });
+  assert.equal(noUntracked.state, "ready");
+  assert.equal(noUntracked.includeUntracked, false);
+  assert.equal(noUntracked.changedFiles, 1);
+  assert.equal(noUntracked.untracked, 0);
+  assert.deepEqual(noUntracked.files, [{ path: "tracked file.txt", code: "MM", kind: "both" }]);
+
+  git("checkout", "--detach");
+  status = await invoke({ cwd: root, forceRefresh: true });
+  assert.equal(status.state, "ready");
+  assert.equal(status.branch, null);
+  assert.ok(status.head);
+  git("checkout", "main");
+
+  const wtBase = mkdtempSync(join(tmpdir(), "codexhost-git-ext-wt-"));
+  t.after(() => rmSync(wtBase, { recursive: true, force: true }));
+  const worktree = join(wtBase, "wt");
+  git("worktree", "add", "-b", "feature/wt", worktree);
+  mkdirSync(join(worktree, "nested"));
+  const previousGitDir = process.env.GIT_DIR;
+  process.env.GIT_DIR = join(root, "does-not-exist");
+  let wtStatus;
+  try {
+    wtStatus = await invoke({ cwd: join(worktree, "nested"), forceRefresh: true });
+  } finally {
+    if (previousGitDir === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = previousGitDir;
+  }
+  assert.equal(wtStatus.state, "ready");
+  assert.equal(wtStatus.isWorktree, true);
+  assert.equal(wtStatus.relativeCwd, "nested");
+  assert.equal(wtStatus.branch, "feature/wt");
+  assert.equal(wtStatus.root.replaceAll("\\", "/").endsWith("/wt"), true);
+
+  git("reset", "--hard");
+  rmSync(join(root, "untracked.txt"), { force: true });
+  git("branch", "tracking");
+  git("branch", "--set-upstream-to=tracking");
+  git("checkout", "-b", "feature-conflict");
+  writeFileSync(join(root, "tracked file.txt"), "feature\n");
+  git("commit", "-am", "feature");
+  git("checkout", "main");
+  writeFileSync(join(root, "tracked file.txt"), "main\n");
+  git("commit", "-am", "main");
+
+  const ahead = await invoke({ cwd: root, forceRefresh: true });
+  assert.equal(ahead.state, "ready");
+  assert.equal(ahead.upstream, "tracking");
+  assert.equal(ahead.ahead, 1);
+  assert.equal(ahead.behind, 0);
+
+  git("config", "remote.origin.url", "https://example.invalid/no-network");
+  git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  git("branch", "--set-upstream-to=origin/main");
+  git("update-ref", "-d", "refs/remotes/origin/main");
+  const gone = await invoke({ cwd: root, forceRefresh: true });
+  assert.equal(gone.state, "ready");
+  assert.equal(gone.upstream, "origin/main");
+  assert.equal(gone.ahead, null);
+  assert.equal(gone.behind, null);
+
+  assert.throws(() => git("merge", "feature-conflict"));
+  const conflict = await invoke({ cwd: root, forceRefresh: true });
+  assert.equal(conflict.state, "ready");
+  assert.equal(conflict.operation, "merge");
+  assert.equal(conflict.conflicted, 1);
+  assert.equal(conflict.changedFiles, 1);
+  assert.deepEqual(conflict.files, [{ path: "tracked file.txt", code: "U", kind: "conflicted" }]);
+
+  const parsed = parseGitStatusEntries(
+    "2 R. N... 100644 100644 100644 abc def R100 new name.ts\x001 .M fake\x00? untracked\nu fake\x00u UU N... 100644 100644 100644 100644 h1 h2 h3 conflict file.ts\x00",
+    2,
+  );
+  assert.deepEqual(parsed, {
+    changedFiles: 3,
+    staged: 1,
+    unstaged: 0,
+    untracked: 1,
+    conflicted: 1,
+    files: [
+      { path: "conflict file.ts", code: "U", kind: "conflicted" },
+      { path: "new name.ts", origPath: "1 .M fake", code: "R", kind: "staged" },
+    ],
+    filesTruncated: 1,
+  });
+  assert.deepEqual(
+    parseGitBranchRef(
+      "refs/heads/feat/sub\0aaa\0origin/feat/sub\0[ahead 9]\nrefs/heads/feat\0bbb\0origin/feat\0[ahead 2, behind 1]\n",
+      "feat",
+    ),
+    { head: "bbb", upstream: "origin/feat", ahead: 2, behind: 1 },
+  );
+});
+
+test("backend never executes repository filters, includeIf, info/attributes, fsmonitor, or submodule filters", async (t) => {
+  const { root, git } = createRepoFixture(t);
+  const helperRoot = mkdtempSync(join(tmpdir(), "codexhost-git-ext-sec-"));
+  t.after(() => rmSync(helperRoot, { recursive: true, force: true }));
+  const marker = join(helperRoot, "filter-executed");
+  const markerScript = join(helperRoot, "mark.mjs");
+  writeFileSync(
+    markerScript,
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(marker)}, "executed");`,
+  );
+  const command = `'${process.execPath.replaceAll("\\", "/")}' '${markerScript.replaceAll("\\", "/")}'`;
+
+  writeFileSync(join(root, "file"), "base\n");
+  writeFileSync(join(root, "eq-file"), "base\n");
+  writeFileSync(join(root, "process-file"), "base\n");
+  writeFileSync(join(root, "info-file"), "base\n");
+  writeFileSync(
+    join(root, ".gitattributes"),
+    "file filter=danger\neq-file filter=danger=x\nprocess-file filter=process-driver\n",
+  );
+  writeFileSync(join(root, ".git", "info", "attributes"), "info-file filter=info-driver\n");
+  git("add", ".");
+  git("commit", "-m", "base");
+
+  const include = join(helperRoot, "included-config");
+  writeFileSync(
+    include,
+    [
+      `[filter "danger"]`,
+      `clean = ${command}`,
+      `required = true`,
+      `[filter "danger=x"]`,
+      `clean = ${command}`,
+      `required = true`,
+      `[filter "process-driver"]`,
+      `process = ${command}`,
+      `[filter "info-driver"]`,
+      `clean = ${command}`,
+      `required = true`,
+      `[core]`,
+      `fsmonitor = ${command}`,
+    ].join("\n"),
+  );
+  git("config", "include.path", include);
+  git("config", "includeIf.onbranch:main.path", include);
+
+  writeFileSync(join(root, "file"), "edit\n");
+  writeFileSync(join(root, "eq-file"), "edit\n");
+  writeFileSync(join(root, "process-file"), "edit\n");
+  writeFileSync(join(root, "info-file"), "edit\n");
+
+  const reader = new WorkspaceGitStatusReader();
+  t.after(() => reader.dispose());
+  const status = await reader.read(root);
+  assert.equal(existsSync(marker), false, "sandboxed status must never run configured filters");
+  assert.equal(status.state, "ready");
+  assert.equal(status.unstaged, 4);
+  assert.equal(status.changedFiles, 4);
+
+  // Negative control: unprotected git status actually invokes the configured filter.
+  try {
+    git("-c", "core.fsmonitor=false", "status", "--porcelain=v2");
+  } catch {
+    // Required filter fails after touching marker.
+  }
+  assert.equal(existsSync(marker), true, "unprotected git status must execute the filter");
+  rmSync(marker, { force: true });
+
+  // Submodule isolation.
+  const child = createRepoFixture(t);
+  writeFileSync(join(child.root, "file"), "child\n");
+  child.git("add", ".");
+  child.git("commit", "-m", "child");
+  const parent = createRepoFixture(t);
+  parent.git("-c", "protocol.file.allow=always", "submodule", "add", child.root, "child");
+  parent.git("commit", "-am", "submodule");
+  const childDir = join(parent.root, "child");
+  const childGit = (...args) =>
+    execFileSync("git", ["-C", childDir, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: NULL_DEVICE },
+    });
+  writeFileSync(join(childDir, ".gitattributes"), "file filter=danger\n");
+  childGit("config", "filter.danger.clean", command);
+  writeFileSync(join(childDir, "file"), "modified child\n");
+
+  const dirtySubmodule = await reader.read(parent.root, { forceRefresh: true });
+  assert.equal(existsSync(marker), false, "parent status must not run child filters");
+  assert.equal(dirtySubmodule.state, "ready");
+  assert.equal(dirtySubmodule.changedFiles, 0);
+
+  childGit("-c", "filter.danger.clean=", "add", "file");
+  childGit(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "-c",
+    "filter.danger.clean=",
+    "commit",
+    "-m",
+    "child-2",
+  );
+  rmSync(marker, { force: true });
+  const movedSubmodule = await reader.read(parent.root, { forceRefresh: true });
+  assert.equal(existsSync(marker), false, "submodule commit check must not run child filters");
+  assert.equal(movedSubmodule.state, "ready");
+  assert.equal(movedSubmodule.changedFiles, 1);
+  assert.equal(movedSubmodule.unstaged, 1);
+});
+
+test("web frontend preserves DOM identity on unchanged refreshes, copies file paths, restores Escape focus, and shows slow-repo hint", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><body><div data-cx-region="app"><main data-cx-region="conversation"><div data-cx-region="composer-dock"><span id="meter"></span></div></main></div></body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const copiedTexts = [];
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      language: "zh-CN",
+      clipboard: {
+        async writeText(text) {
+          copiedTexts.push(text);
+        },
+      },
+    },
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  try {
+    const controller = new AbortController();
+    let currentSession = {
+      id: "s1",
+      title: "Repo A",
+      cwd: "/repo/a",
+      workspaceId: "ws-a",
+      isBlank: false,
+      isRemote: false,
+      running: false,
+    };
+    const listeners = new Set();
+    const storageListeners = new Set();
+    let storedSettings = {
+      pollIntervalSec: "10",
+      showAheadBehindInPill: true,
+      includeUntracked: true,
+    };
+    let callCount = 0;
+    const invoked = [];
+    const mounts = new Set();
+
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          const parent =
+            target === "composer-dock"
+              ? document.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]')
+              : null;
+          if (!parent) return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") parent.prepend(container);
+          else parent.append(container);
+          mounts.add(container);
+          return {
+            container,
+            dispose() {
+              mounts.delete(container);
+              container.remove();
+            },
+          };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: {
+        get: async () => ({ ...storedSettings }),
+        set: async (v) => v,
+        onChange(fn) {
+          storageListeners.add(fn);
+          return () => storageListeners.delete(fn);
+        },
+      },
+      backend: {
+        async invoke(method, params) {
+          callCount++;
+          invoked.push({ method, params });
+          if (params.cwd === "/repo/a") {
+            return {
+              state: "ready",
+              root: "/repo/a",
+              relativeCwd: "packages/ui",
+              branch: "feat/plugin",
+              head: "1234567890abcdef",
+              upstream: "origin/feat/plugin",
+              ahead: 2,
+              behind: 1,
+              isWorktree: true,
+              operation: "rebase",
+              includeUntracked: params.includeUntracked,
+              durationMs: callCount === 1 ? 42 : 1_850,
+              changedFiles: params.includeUntracked ? 3 : 2,
+              staged: 1,
+              unstaged: 1,
+              untracked: params.includeUntracked ? 1 : 0,
+              conflicted: 0,
+              files: [
+                { path: "src/app.ts", code: "M", kind: "staged" },
+                { path: "src/new.ts", origPath: "src/old.ts", code: "R", kind: "staged" },
+              ],
+              filesTruncated: params.includeUntracked ? 1 : 0,
+              checkedAt: new Date(Date.UTC(2026, 10, 27, 6, 0, callCount)).toISOString(),
+            };
+          }
+          return { state: "not-repository" };
+        },
+      },
+      session: {
+        getActive: () => (currentSession ? { ...currentSession } : null),
+        onChange(fn) {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const pillBefore = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pillBefore, "Git status pill should mount in composer-dock");
+    assert.match(pillBefore.textContent, /feat\/plugin/);
+    assert.match(pillBefore.textContent, /WT/);
+    assert.match(pillBefore.textContent, /REBASING/);
+    assert.match(pillBefore.textContent, /↑2 ↓1/);
+    assert.match(pillBefore.textContent, /● 3/);
+
+    // Open popover, verify duration, file copy buttons, and DOM stability across refresh.
+    pillBefore.click();
+    const dialog = document.querySelector(".cx-git-ext-panel");
+    assert.ok(dialog);
+    assert.match(dialog.textContent, /42ms/);
+    const fileListBefore = dialog.querySelector(".cx-git-ext-files");
+    const fileCopyButtons = dialog.querySelectorAll(".cx-git-ext-file .cx-git-ext-copy");
+    assert.equal(fileCopyButtons.length, 2, "Every changed file item should have a copy button");
+    fileCopyButtons[1].click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(copiedTexts.at(-1), "src/new.ts");
+
+    // Manual refresh returning identical status except slow durationMs (1850ms):
+    // Pill button DOM element identity must be preserved (no unnecessary pill rebuild!),
+    // while popover updates to display the slow-repo warning and 1850ms duration.
+    dialog.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.strictEqual(
+      document.querySelector(".cx-git-ext-pill"),
+      pillBefore,
+      "Pill DOM must not be destroyed/rebuilt when visual pill fingerprint is unchanged",
+    );
+    assert.match(document.querySelector(".cx-git-ext-panel").textContent, /1850ms/);
+    assert.ok(
+      document.querySelector(".cx-git-ext-hint-warn"),
+      "Slow scan (>=1500ms) should display slow-repo warning hint",
+    );
+
+    // Another refresh with identical slow-state fingerprint keeps popover list DOM intact in place.
+    const fileListSlow = document.querySelector(".cx-git-ext-files");
+    document.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.strictEqual(
+      document.querySelector(".cx-git-ext-files"),
+      fileListSlow,
+      "Popover file list DOM should stay intact in place when only timestamp updates",
+    );
+    assert.notEqual(fileListBefore, null);
+
+    // Escape closes popover and restores focus to the pill button.
+    document.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape" }));
+    assert.equal(document.querySelector(".cx-git-ext-panel"), null);
+    assert.strictEqual(document.activeElement, pillBefore);
+
+    // Live setting change hides ↑↓ in pill without extra backend call.
+    const callsBeforeToggle = invoked.length;
+    storedSettings = { ...storedSettings, showAheadBehindInPill: false };
+    for (const fn of storageListeners) fn({ ...storedSettings });
+    assert.equal(invoked.length, callsBeforeToggle);
+    assert.doesNotMatch(document.querySelector(".cx-git-ext-pill").textContent, /↑2/);
+
+    // Clean disposal leaves zero mounted DOM, popovers, or listeners.
+    controller.abort();
+    dispose?.();
+    assert.equal(document.querySelector('[data-cx-web-ext-mount="git-branch-status"]'), null);
+    assert.equal(document.querySelector(".cx-git-ext-panel"), null);
+    assert.equal(listeners.size, 0);
+    assert.equal(storageListeners.size, 0);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
+    dom.window.close();
+  }
+});
+
+test("web frontend falls back cleanly on current CodexHost without api.session or composer-dock region", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><head><base href="./"></head><body>
+      <div data-cx-region="app">
+        <main data-cx-region="conversation">
+          <div data-conversation-content="" data-conversation-session="thread-1">
+            <div data-composer-dock><span id="meter"></span></div>
+          </div>
+        </main>
+      </div>
+    </body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const prevFetch = globalThis.fetch;
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: dom.window.navigator,
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  const sessionMap = {
+    "thread-1": { sessionId: "thread-1", cwd: "/repo/legacy-a", running: false, blank: false },
+    "thread-2": { sessionId: "thread-2", cwd: "/repo/legacy-b", running: false, blank: false },
+  };
+  let fetchCalls = 0;
+  globalThis.fetch = async (_url, init) => {
+    fetchCalls++;
+    await new Promise((r) => setTimeout(r, 25));
+    const body = JSON.parse(init.body);
+    const id = body.payload.args.request.sessionId;
+    const item = sessionMap[id];
+    return {
+      ok: true,
+      async json() {
+        return { result: { ok: true, value: { items: item ? [item] : [] } } };
+      },
+    };
+  };
+
+  try {
+    const controller = new AbortController();
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          if (typeof target === "string") return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") target.prepend(container);
+          else target.append(container);
+          return {
+            container,
+            dispose() {
+              container.remove();
+            },
+          };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: { get: async () => ({}), set: async (v) => v, onChange: () => () => {} },
+      backend: {
+        async invoke(_method, params) {
+          return {
+            state: "ready",
+            root: params.cwd,
+            relativeCwd: null,
+            branch: params.cwd.endsWith("-a") ? "main" : "dev",
+            head: "abcdef1234567",
+            upstream: null,
+            ahead: null,
+            behind: null,
+            isWorktree: false,
+            operation: null,
+            includeUntracked: true,
+            durationMs: 18,
+            changedFiles: params.cwd.endsWith("-a") ? 2 : 0,
+            staged: 1,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            files: [],
+            filesTruncated: 0,
+            checkedAt: "2026-11-27T07:00:00.000Z",
+          };
+        },
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    const app = document.querySelector('[data-cx-region="app"]');
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setTimeout(r, 4));
+      const tick = document.createElement("span");
+      tick.textContent = String(i);
+      app.append(tick);
+    }
+    await new Promise((r) => setTimeout(r, 120));
+
+    let pill = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pill, "Compat mode must not livelock under concurrent DOM mutations");
+    assert.equal(fetchCalls, 1, "Must not spam session/list while lookup is already in flight");
+    assert.match(pill.textContent, /main/);
+    assert.match(pill.textContent, /● 2/);
+
+    document
+      .querySelector("[data-conversation-session]")
+      .setAttribute("data-conversation-session", "thread-2");
+    await new Promise((r) => setTimeout(r, 150));
+
+    pill = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pill);
+    assert.match(pill.textContent, /dev/);
+    assert.doesNotMatch(pill.textContent, /●/);
+
+    controller.abort();
+    dispose?.();
+    assert.equal(document.querySelector('[data-cx-web-ext-mount="git-branch-status"]'), null);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
+    globalThis.fetch = prevFetch;
+    dom.window.close();
+  }
+});

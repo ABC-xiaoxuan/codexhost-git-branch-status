@@ -1,0 +1,77 @@
+{
+  "manifestVersion": 2,
+  "id": "git-branch-status",
+  "name": {
+    "en": "Git Branch Status",
+    "zh-CN": "Git 分支状态"
+  },
+  "version": "0.3.0",
+  "description": {
+    "en": "Show live read-only Git branch, sync status, and changed files below the Web composer",
+    "zh-CN": "在 Web 输入框下方实时展示只读 Git 分支、同步状态与变更文件清单"
+  },
+  "details": {
+    "en": "Displays the active local session's Git branch, worktree/rebase/merge indicators, upstream ahead/behind counts, and changed file list in the Web composer dock with one-click copy. Uses a sandboxed read-only Git backend that never executes repository filters, hooks, or network requests.",
+    "zh-CN": "在 Web 输入框下方实时展示当前本地会话的 Git 分支、Worktree/Rebase/Merge 状态徽标、上游领先/落后计数与变更文件列表，支持一键复制分支/提交/路径。后台采用隔离的只读 Git 检查机制，绝不执行仓库 filter、hook 或网络请求。"
+  },
+  "author": "ABC-xiaoxuan",
+  "repository": "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status",
+  "categories": ["tools", "workflow"],
+  "icon": "assets/icon.png",
+  "settingsSchema": [
+    {
+      "key": "pollIntervalSec",
+      "type": "select",
+      "label": {
+        "en": "Auto-refresh interval",
+        "zh-CN": "自动刷新间隔"
+      },
+      "description": {
+        "en": "How often to poll local Git status while the page is visible.",
+        "zh-CN": "页面可见时轮询本机 Git 状态的频率。"
+      },
+      "default": "10",
+      "options": [
+        { "value": "5", "label": { "en": "Every 5 seconds", "zh-CN": "每 5 秒" } },
+        { "value": "10", "label": { "en": "Every 10 seconds", "zh-CN": "每 10 秒" } },
+        { "value": "30", "label": { "en": "Every 30 seconds", "zh-CN": "每 30 秒" } },
+        { "value": "0", "label": { "en": "Manual refresh only", "zh-CN": "仅手动刷新" } }
+      ]
+    },
+    {
+      "key": "showAheadBehindInPill",
+      "type": "boolean",
+      "label": {
+        "en": "Show ahead/behind counts in pill",
+        "zh-CN": "胶囊直接显示领先/落后计数"
+      },
+      "description": {
+        "en": "Display compact ↑/↓ tracking counts next to the branch name below the composer.",
+        "zh-CN": "在输入框下方胶囊的分支名旁紧凑显示 ↑/↓ 上游计数（窄屏自动隐藏）。"
+      },
+      "default": true
+    },
+    {
+      "key": "includeUntracked",
+      "type": "boolean",
+      "label": {
+        "en": "Scan untracked files",
+        "zh-CN": "扫描未跟踪文件"
+      },
+      "description": {
+        "en": "Disable in huge monorepos to skip scanning untracked files for faster status checks.",
+        "zh-CN": "在超大 monorepo 中关闭此项可跳过未跟踪文件扫描以降低磁盘 I/O。"
+      },
+      "default": true
+    }
+  ],
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "codexhost-git-branch-status",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "CodexHost unified Host extension that displays live read-only Git branch, sync status, and changed files below the Web composer.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status.git"
+  },
+  "scripts": {
+    "test": "node --test test/extension.test.mjs",
+    "build": "node scripts/package-zip.mjs",
+    "icon": "node scripts/generate-icon.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}
