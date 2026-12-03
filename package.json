@@ -1,6 +1,6 @@
 {
   "name": "codexhost-git-branch-status",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "description": "CodexHost unified Host extension that displays live read-only Git branch, sync status, and changed files below the Web composer.",

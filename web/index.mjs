@@ -447,11 +447,13 @@ function computePopoverFingerprint(status, copy, uiState) {
     Boolean(uiState.filesExpanded),
     uiState.expandedDiffPath ?? "",
     uiState.diffState?.key ?? "",
+    uiState.diffState?.rev ?? 0,
     Boolean(uiState.diffState?.loading),
     uiState.diffState?.result?.state ?? "",
     uiState.diffState?.result?.lines?.length ?? -1,
     Boolean(uiState.commitsOpen),
     uiState.commitsState?.key ?? "",
+    uiState.commitsState?.rev ?? 0,
     Boolean(uiState.commitsState?.loading),
     uiState.commitsState?.result?.state ?? "",
     uiState.commitsState?.result?.commits?.length ?? -1,
@@ -922,7 +924,7 @@ export function activate(api) {
     if (!session || session.isRemote || !session.cwd) return;
     const key = `${ready.root}:${ready.head ?? ""}:${file.path}:${file.kind}`;
     const token = ++diffRequestToken;
-    diffState = { key, loading: true, result: null };
+    diffState = { key, rev: token, loading: true, result: null };
     renderPopover();
     try {
       const result = await api.backend.invoke("gitDiff", {
@@ -935,25 +937,32 @@ export function activate(api) {
       if (disposed || api.signal.aborted || token !== diffRequestToken) return;
       diffState = {
         key,
+        rev: token,
         loading: false,
         result: result && typeof result === "object" ? result : { state: "unavailable", reason: "git-failed" },
       };
     } catch {
       if (disposed || api.signal.aborted || token !== diffRequestToken) return;
-      diffState = { key, loading: false, result: { state: "unavailable", reason: "git-failed" } };
+      diffState = { key, rev: token, loading: false, result: { state: "unavailable", reason: "git-failed" } };
     }
     if (popoverOpen) renderPopover();
   };
 
-  const loadRecentCommits = async (ready) => {
+  const loadRecentCommits = async (ready, force = false) => {
     const session = currentSession;
     if (!session || session.isRemote || !session.cwd) return;
     const key = `${ready.root}:${ready.head ?? ""}`;
-    if (commitsState && commitsState.key === key && !commitsState.loading && commitsState.result?.state === "ready") {
+    if (
+      !force &&
+      commitsState &&
+      commitsState.key === key &&
+      !commitsState.loading &&
+      commitsState.result?.state === "ready"
+    ) {
       return;
     }
     const token = ++commitsRequestToken;
-    commitsState = { key, loading: true, result: null };
+    commitsState = { key, rev: token, loading: true, result: null };
     renderPopover();
     try {
       const result = await api.backend.invoke("gitLog", {
@@ -965,14 +974,36 @@ export function activate(api) {
       if (disposed || api.signal.aborted || token !== commitsRequestToken) return;
       commitsState = {
         key,
+        rev: token,
         loading: false,
         result: result && typeof result === "object" ? result : { state: "unavailable", reason: "git-failed" },
       };
     } catch {
       if (disposed || api.signal.aborted || token !== commitsRequestToken) return;
-      commitsState = { key, loading: false, result: { state: "unavailable", reason: "git-failed" } };
+      commitsState = { key, rev: token, loading: false, result: { state: "unavailable", reason: "git-failed" } };
     }
     if (popoverOpen) renderPopover();
+  };
+
+  const refreshOpenDetails = () => {
+    if (disposed || api.signal.aborted || !popoverOpen) return;
+    const ready = statusState?.value?.state === "ready" ? statusState.value : null;
+    if (!ready) return;
+    if (expandedDiffPath) {
+      const files = Array.isArray(ready.files) ? ready.files : [];
+      const matched = files.find((f) => f.path === expandedDiffPath);
+      if (matched) {
+        void loadFileDiff(matched, ready);
+      } else {
+        expandedDiffPath = null;
+        diffState = null;
+        diffRequestToken++;
+        renderPopover();
+      }
+    }
+    if (commitsOpen && ready.head !== null) {
+      void loadRecentCommits(ready, true);
+    }
   };
 
   const updatePopoverFooterInPlace = (status, copy) => {
@@ -1602,7 +1633,9 @@ export function activate(api) {
     refreshBtn.className = "cx-git-ext-refresh";
     refreshBtn.append(createRefreshIcon(), document.createTextNode(copy.refresh));
     refreshBtn.addEventListener("click", () => {
-      void fetchStatus({ forceRefresh: true });
+      void fetchStatus({ forceRefresh: true }).then(() => {
+        refreshOpenDetails();
+      });
     });
     popoverRefreshBtnEl = refreshBtn;
     footer.append(refreshBtn);

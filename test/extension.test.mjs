@@ -48,7 +48,7 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "git-branch-status");
-  assert.equal(manifest.version, "0.4.0");
+  assert.equal(manifest.version, "0.4.1");
   assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
@@ -1590,6 +1590,8 @@ test("web frontend v0.4.0 supports stat filtering, copy all paths, inline diff, 
     ];
     let diffInvocations = 0;
     let logInvocations = 0;
+    let diffBodyLine = "+newLine()";
+    let includeStagedFile = true;
 
     const api = {
       id: "git-branch-status",
@@ -1635,7 +1637,7 @@ test("web frontend v0.4.0 supports stat filtering, copy all paths, inline diff, 
               lines: [
                 { type: "hunk", text: "@@ -1,2 +1,3 @@" },
                 { type: "del", text: "-oldLine()" },
-                { type: "add", text: "+newLine()" },
+                { type: "add", text: diffBodyLine },
                 { type: "add", text: "+extraLine()" },
               ],
             };
@@ -1704,12 +1706,12 @@ test("web frontend v0.4.0 supports stat filtering, copy all paths, inline diff, 
             includeUntracked: true,
             durationMs: 22,
             headFingerprint: "fp-1",
-            changedFiles: manyFiles.length,
-            staged: 2,
+            changedFiles: includeStagedFile ? manyFiles.length : manyFiles.length - 1,
+            staged: includeStagedFile ? 2 : 1,
             unstaged: 1,
             untracked: 33,
             conflicted: 0,
-            files: manyFiles,
+            files: includeStagedFile ? manyFiles : manyFiles.slice(1),
             filesTruncated: 0,
             checkedAt: "2026-12-03T06:00:00.000Z",
           };
@@ -1790,6 +1792,20 @@ test("web frontend v0.4.0 supports stat filtering, copy all paths, inline diff, 
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(logInvocations, 1);
     assert.match(panel.querySelector(".cx-git-ext-commits").textContent, /abcdef1/);
+
+    // Clicking Refresh in popover also refreshes the currently open diff & recent commits in place.
+    diffBodyLine = "+updatedLine()";
+    panel.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(diffInvocations, 2, "Manual Refresh must re-fetch the currently expanded diff");
+    assert.equal(logInvocations, 2, "Manual Refresh must re-fetch expanded recent commits");
+    assert.match(panel.querySelector(".cx-git-ext-diff-drawer").textContent, /\+updatedLine\(\)/);
+
+    // If the expanded file disappears on refresh (e.g. reverted/committed), its diff drawer closes cleanly.
+    includeStagedFile = false;
+    panel.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(panel.querySelector(".cx-git-ext-diff-drawer"), null);
 
     controller.abort();
     dispose?.();

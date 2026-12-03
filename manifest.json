@@ -5,7 +5,7 @@
     "en": "Git Branch Status",
     "zh-CN": "Git 分支状态"
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": {
     "en": "Live read-only Git branch, sync status, diff preview, worktrees, and commit log below the Web composer",
     "zh-CN": "在 Web 输入框下方实时展示只读 Git 分支、同步状态、Diff 预览、Worktree 与提交记录"
