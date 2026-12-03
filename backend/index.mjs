@@ -6,6 +6,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
@@ -20,6 +21,7 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const MAX_EXCLUDE_BYTES = 256 * 1024;
+const MAX_STASH_LOG_BYTES = 256 * 1024;
 const MAX_HEAD_BYTES = 4 * 1024;
 const MAX_GITDIR_BYTES = 4 * 1024;
 const MAX_WORKTREES = 32;
@@ -30,7 +32,11 @@ const CACHE_TTL_MS = 2_000;
 const MAX_CACHE_ENTRIES = 128;
 const MAX_CONCURRENT = 4;
 const MAX_CWD_LENGTH = 4_096;
-const MAX_RETURNED_FILES = 30;
+const MAX_RETURNED_FILES = 200;
+const MAX_DIFF_BYTES = 64 * 1024;
+const MAX_DIFF_LINES = 200;
+const DEFAULT_LOG_LIMIT = 5;
+const MAX_LOG_LIMIT = 10;
 const GIT_TIMEOUT_MS = 5_000;
 const OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
 
@@ -139,7 +145,7 @@ export function parseGitStatusEntries(output, maxFiles = MAX_RETURNED_FILES) {
   };
 }
 
-/** Parse `for-each-ref --format=%(refname)%00%(objectname)%00%(upstream:short)%00%(upstream:track)`. */
+/** Parse `for-each-ref --format=%(refname)%00%(objectname)%00%(upstream:short)%00%(upstream:track)[%00%(committerdate:unix)%00%(contents:subject)]`. */
 export function parseGitBranchRef(output, branch) {
   const expectedRef = `refs/heads/${branch}`;
   for (const line of output.split(/\r?\n/u)) {
@@ -149,9 +155,15 @@ export function parseGitBranchRef(output, branch) {
     const head = parts[1] || null;
     const upstream = parts[2] || null;
     const track = parts[3] ?? "";
-    if (!upstream) return { head, upstream: null, ahead: null, behind: null };
-    if (track === "[gone]") return { head, upstream, ahead: null, behind: null };
-    if (track === "") return { head, upstream, ahead: 0, behind: 0 };
+    const extra = {};
+    if (parts.length > 4) {
+      const parsedTime = Number(parts[4]);
+      extra.commitTime = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : null;
+      extra.commitSubject = (parts[5] ?? "").trim() || null;
+    }
+    if (!upstream) return { head, upstream: null, ahead: null, behind: null, ...extra };
+    if (track === "[gone]") return { head, upstream, ahead: null, behind: null, ...extra };
+    if (track === "") return { head, upstream, ahead: 0, behind: 0, ...extra };
     const match = /^\[(?:ahead (\d+)(?:, behind (\d+))?|behind (\d+))\]$/u.exec(track);
     if (!match) throw new Error("Invalid Git upstream tracking status");
     return {
@@ -160,9 +172,130 @@ export function parseGitBranchRef(output, branch) {
       ahead: match[1] !== undefined ? Number(match[1]) : 0,
       behind:
         match[2] !== undefined ? Number(match[2]) : match[3] !== undefined ? Number(match[3]) : 0,
+      ...extra,
     };
   }
   return { head: null, upstream: null, ahead: null, behind: null };
+}
+
+/**
+ * Convert a Git remote URL (HTTPS / SSH / SCP) into safe https:// browser links.
+ * Strictly rejects non-HTTP(S)/SSH schemes, embedded credentials, and malformed hosts/paths.
+ */
+export function parseRemoteWebUrl(rawUrl, branch = null) {
+  const empty = { repoUrl: null, branchUrl: null };
+  if (typeof rawUrl !== "string") return empty;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2_048 || /[\s\0-\x1f\x7f]/u.test(trimmed)) return empty;
+
+  let candidate = null;
+  const scpMatch = /^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+):([^/].*)$/u.exec(trimmed);
+  if (scpMatch && !trimmed.includes("://")) {
+    candidate = `https://${scpMatch[1]}/${scpMatch[2]}`;
+  } else if (/^(?:https|ssh|git):\/\//iu.test(trimmed)) {
+    candidate = trimmed.replace(/^(?:ssh|git):\/\//iu, "https://");
+  } else {
+    return empty;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return empty;
+  }
+  if (parsed.protocol !== "https:") return empty;
+  // Never leak embedded credentials in https:// URLs.
+  if (trimmed.toLowerCase().startsWith("https://") && (parsed.username || parsed.password)) {
+    return empty;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || !host.includes(".") || !/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/u.test(host)) {
+    return empty;
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/u, "").replace(/\.git$/iu, "");
+  const segments = cleanPath.split("/").filter(Boolean);
+  if (segments.length < 2 || segments.some((seg) => seg === "." || seg === "..")) {
+    return empty;
+  }
+  const portPart =
+    trimmed.toLowerCase().startsWith("https://") && parsed.port ? `:${parsed.port}` : "";
+  const repoUrl = `https://${host}${portPart}/${segments.map((s) => encodeURIComponent(decodeURIComponentSafe(s))).join("/")}`;
+
+  let branchUrl = null;
+  if (typeof branch === "string" && branch.length > 0 && !branch.includes("\0")) {
+    const encodedBranch = branch
+      .split("/")
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+    if (host === "gitlab.com" || host.startsWith("gitlab.")) {
+      branchUrl = `${repoUrl}/-/tree/${encodedBranch}`;
+    } else if (host === "bitbucket.org") {
+      branchUrl = `${repoUrl}/src/${encodedBranch}`;
+    } else {
+      branchUrl = `${repoUrl}/tree/${encodedBranch}`;
+    }
+  }
+  return { repoUrl, branchUrl };
+}
+
+function decodeURIComponentSafe(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function parseUnifiedDiff(rawOutput, maxLines = MAX_DIFF_LINES) {
+  const lines = [];
+  let additions = 0;
+  let deletions = 0;
+  let binary = false;
+  let truncated = false;
+  const rawLines = rawOutput.split(/\r?\n/u);
+  if (rawLines.length > 0 && rawLines.at(-1) === "") rawLines.pop();
+
+  for (const line of rawLines) {
+    if (
+      line.startsWith("Binary files ") ||
+      line === "GIT binary patch"
+    ) {
+      binary = true;
+      continue;
+    }
+    if (
+      line.startsWith("diff --git ") ||
+      line.startsWith("index ") ||
+      line.startsWith("--- ") ||
+      line.startsWith("+++ ") ||
+      line.startsWith("new file mode ") ||
+      line.startsWith("deleted file mode ") ||
+      line.startsWith("old mode ") ||
+      line.startsWith("new mode ") ||
+      line.startsWith("similarity index ") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ")
+    ) {
+      continue;
+    }
+    let type = "ctx";
+    if (line.startsWith("@@")) {
+      type = "hunk";
+    } else if (line.startsWith("+")) {
+      type = "add";
+      additions++;
+    } else if (line.startsWith("-")) {
+      type = "del";
+      deletions++;
+    }
+    if (lines.length < maxLines) {
+      lines.push({ type, text: line });
+    } else {
+      truncated = true;
+    }
+  }
+  return { lines, additions, deletions, binary, truncated };
 }
 
 function gitEnvironment(extra = {}) {
@@ -300,6 +433,50 @@ async function readHeadFileFast(gitDir) {
   }
 }
 
+/** Count stashes via pure-fs reflog check (zero git spawns). */
+async function readStashCount(commonDir) {
+  const stashLog = join(commonDir, "logs", "refs", "stash");
+  try {
+    const info = await lstat(stashLog);
+    if (info.isFile() && info.size <= MAX_STASH_LOG_BYTES) {
+      const raw = await readFile(stashLog, "utf8");
+      let count = 0;
+      for (const line of raw.split(/\r?\n/u)) {
+        if (line.trim().length > 0) count++;
+      }
+      return count;
+    }
+  } catch {
+    // Fall back to checking refs/stash presence when reflogs are disabled.
+  }
+  return (await pathExists(join(commonDir, "refs", "stash"))) ? 1 : 0;
+}
+
+function extractRemoteOriginUrl(rawConfigOutput) {
+  let remoteOriginUrl = null;
+  for (const entry of rawConfigOutput.split("\0")) {
+    if (!entry) continue;
+    const newline = entry.indexOf("\n");
+    if (newline < 0) continue;
+    const key = entry.slice(0, newline).toLowerCase();
+    if (key === "remote.origin.url") {
+      const val = entry.slice(newline + 1).trim();
+      if (val) remoteOriginUrl = val;
+    }
+  }
+  return remoteOriginUrl;
+}
+
+function normalizeRepoRelativeFilePath(filePath) {
+  if (typeof filePath !== "string" || !filePath || filePath.length > MAX_CWD_LENGTH) return null;
+  if (filePath.includes("\0") || filePath.includes("\n") || filePath.includes("\r")) return null;
+  const normalized = filePath.replaceAll("\\", "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/u.test(normalized)) return null;
+  const parts = normalized.split("/");
+  if (parts.some((p) => p === "" || p === "." || p === "..")) return null;
+  return normalized;
+}
+
 function buildSanitizedSandboxConfig(rawConfigOutput) {
   const safeCore = new Map();
   let objectFormat = "sha1";
@@ -344,6 +521,7 @@ export class WorkspaceGitStatusReader {
   #layoutCache = new Map();
   #configCache = new Map();
   #refCache = new Map();
+  #detachedCommitCache = new Map();
   #sandboxCache = new Map();
   #sandboxLocks = new Map();
   #activeControllers = new Set();
@@ -366,6 +544,7 @@ export class WorkspaceGitStatusReader {
     this.#layoutCache.clear();
     this.#configCache.clear();
     this.#refCache.clear();
+    this.#detachedCommitCache.clear();
     this.#sandboxCache.clear();
   }
 
@@ -563,7 +742,7 @@ export class WorkspaceGitStatusReader {
     const cacheKey = `${commonDir}\0${gitDir}`;
     const cached = this.#configCache.get(cacheKey);
     if (!forceRefresh && cached && cached.stamp === stamp) {
-      return cached.body;
+      return cached;
     }
     const rawSafeConfig = await this.#runGit([
       "-C",
@@ -571,7 +750,7 @@ export class WorkspaceGitStatusReader {
       "config",
       "--null",
       "--get-regexp",
-      "^(core\\.(autocrlf|eol|filemode|symlinks|ignorecase|precomposeunicode)|extensions\\.objectformat)$",
+      "^(core\\.(autocrlf|eol|filemode|symlinks|ignorecase|precomposeunicode)|extensions\\.objectformat|remote\\.origin\\.url)$",
     ])
       .then(({ stdout }) => stdout)
       .catch((error) => {
@@ -579,10 +758,41 @@ export class WorkspaceGitStatusReader {
         throw error;
       });
     const body = buildSanitizedSandboxConfig(rawSafeConfig);
+    const remoteOriginUrl = extractRemoteOriginUrl(rawSafeConfig);
+    const result = { stamp, body, remoteOriginUrl };
     this.#configCache.delete(cacheKey);
-    this.#configCache.set(cacheKey, { stamp, body });
+    this.#configCache.set(cacheKey, result);
     pruneMap(this.#configCache, MAX_CACHE_ENTRIES);
-    return body;
+    return result;
+  }
+
+  async #resolveDetachedCommitInfo(cwd, oid) {
+    if (!oid) return { commitTime: null, commitSubject: null };
+    const cached = this.#detachedCommitCache.get(oid);
+    if (cached) return cached;
+    try {
+      const { stdout } = await this.#runGit(
+        ["-C", cwd, "log", "-1", "--format=%ct%x00%s", oid],
+        {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: NULL_DEVICE,
+          GIT_ALLOW_PROTOCOL: "",
+        },
+      );
+      const line = stdout.replace(/[\r\n]+$/u, "");
+      const [rawTime, rawSubject] = line.split("\0");
+      const parsedTime = Number(rawTime);
+      const info = {
+        commitTime: Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : null,
+        commitSubject: (rawSubject ?? "").trim() || null,
+      };
+      this.#detachedCommitCache.delete(oid);
+      this.#detachedCommitCache.set(oid, info);
+      pruneMap(this.#detachedCommitCache, MAX_CACHE_ENTRIES);
+      return info;
+    } catch {
+      return { commitTime: null, commitSubject: null };
+    }
   }
 
   async #resolveBranchRefInfo(cwd, gitDir, commonDir, branch, forceRefresh) {
@@ -610,7 +820,7 @@ export class WorkspaceGitStatusReader {
       "-C",
       cwd,
       "for-each-ref",
-      "--format=%(refname)%00%(objectname)%00%(upstream:short)%00%(upstream:track)",
+      "--format=%(refname)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:unix)%00%(contents:subject)",
       `refs/heads/${branch}`,
     ]);
     const info = parseGitBranchRef(refOut, branch);
@@ -639,11 +849,12 @@ export class WorkspaceGitStatusReader {
    * Holds no persistent OS file handles (safe for `git worktree remove` on Windows).
    */
   async #readHeadFingerprint(gitDir, commonDir) {
-    const [fastHead, headStamp, indexStamp, packedRefsStamp, operation] = await Promise.all([
+    const [fastHead, headStamp, indexStamp, packedRefsStamp, stashStamp, operation] = await Promise.all([
       readHeadFileFast(gitDir),
       fileStamp(join(gitDir, "HEAD")),
       fileStamp(join(gitDir, "index")),
       fileStamp(join(commonDir, "packed-refs")),
+      fileStamp(join(commonDir, "logs", "refs", "stash")),
       detectGitOperation(gitDir),
     ]);
     let branch = null;
@@ -664,6 +875,7 @@ export class WorkspaceGitStatusReader {
       branchRefStamp,
       packedRefsStamp,
       indexStamp,
+      stashStamp,
     ].join("|");
     return {
       fastHead,
@@ -861,6 +1073,7 @@ export class WorkspaceGitStatusReader {
       isTemp: w.isTemp,
       locked: w.locked,
       active: w.canonGitDir === targetLayout.canonGitDir,
+      activityMs: w.activityMs || null,
     }));
   }
 
@@ -946,11 +1159,13 @@ export class WorkspaceGitStatusReader {
       const { root, gitDir, commonDir, canonGitDir, isWorktree, relativeCwd } = targetLayout;
       const gitCwd = targetLayout.canonGitDir === sessionLayout.canonGitDir ? cwd : root;
 
-      // Read HEAD/operation/ref/index stamps directly from disk (0 git processes in the common case).
-      const [headSnap, configBody] = await Promise.all([
+      // Read HEAD/operation/ref/index/stash stamps directly from disk (0 git processes in the common case).
+      const [headSnap, configInfo, stashCount] = await Promise.all([
         this.#readHeadFingerprint(gitDir, commonDir),
         this.#resolveSanitizedConfig(gitCwd, gitDir, commonDir, forceRefresh),
+        readStashCount(commonDir),
       ]);
+      const configBody = configInfo.body;
       const { fastHead, operation, headStamp } = headSnap;
       const wtFp = this.#buildWorktreeFingerprint(scan, targetLayout, autoFollowedWorktree);
       const headFingerprint = `${headSnap.fingerprint}#${wtFp}`;
@@ -967,7 +1182,14 @@ export class WorkspaceGitStatusReader {
         refInfo = await this.#resolveBranchRefInfo(gitCwd, gitDir, commonDir, branch, forceRefresh);
       } else if (fastHead?.kind === "detached") {
         branch = null;
-        refInfo = { head: fastHead.head, upstream: null, ahead: null, behind: null };
+        const detachedMeta = await this.#resolveDetachedCommitInfo(gitCwd, fastHead.head);
+        refInfo = {
+          head: fastHead.head,
+          upstream: null,
+          ahead: null,
+          behind: null,
+          ...detachedMeta,
+        };
       } else {
         // Fallback for unusual HEAD formats.
         branch = await this.#runGit(["-C", gitCwd, "symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -991,7 +1213,8 @@ export class WorkspaceGitStatusReader {
               if (exitCode(error) === 1) return null;
               throw error;
             });
-          refInfo = { head, upstream: null, ahead: null, behind: null };
+          const detachedMeta = await this.#resolveDetachedCommitInfo(gitCwd, head);
+          refInfo = { head, upstream: null, ahead: null, behind: null, ...detachedMeta };
         }
       }
       if (branch === null && refInfo.head === null) throw new Error("Missing Git HEAD");
@@ -1008,6 +1231,10 @@ export class WorkspaceGitStatusReader {
         configBody,
         includeUntracked,
       );
+      const { repoUrl: remoteRepoUrl, branchUrl: remoteBranchUrl } = parseRemoteWebUrl(
+        configInfo.remoteOriginUrl,
+        branch,
+      );
       const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
       return {
         state: "ready",
@@ -1016,9 +1243,14 @@ export class WorkspaceGitStatusReader {
         relativeCwd,
         branch,
         head: refInfo.head,
+        headSubject: refInfo.commitSubject ?? null,
+        headCommitTime: refInfo.commitTime ?? null,
         upstream: refInfo.upstream,
         ahead: refInfo.ahead,
         behind: refInfo.behind,
+        remoteRepoUrl,
+        remoteBranchUrl,
+        stashCount,
         isWorktree,
         autoFollowedWorktree,
         pinnedWorktree,
@@ -1053,15 +1285,7 @@ export class WorkspaceGitStatusReader {
     }
   }
 
-  async #readSandboxedStatus(
-    canonGitDir,
-    root,
-    gitDir,
-    commonDir,
-    head,
-    configBody,
-    includeUntracked,
-  ) {
+  async #withPreparedSandbox(canonGitDir, commonDir, head, configBody, task) {
     const sandboxKey = createHash("sha256").update(canonGitDir).digest("hex").slice(0, 24);
     return this.#withSandboxLock(sandboxKey, async () => {
       const sandboxRoot = await this.#ensureSandboxRoot();
@@ -1127,7 +1351,20 @@ export class WorkspaceGitStatusReader {
       }
 
       if (writes.length > 0) await Promise.all(writes);
+      return task(sandbox);
+    });
+  }
 
+  async #readSandboxedStatus(
+    canonGitDir,
+    root,
+    gitDir,
+    commonDir,
+    head,
+    configBody,
+    includeUntracked,
+  ) {
+    return this.#withPreparedSandbox(canonGitDir, commonDir, head, configBody, async (sandbox) => {
       const { stdout } = await this.#runGit(
         [
           "status",
@@ -1151,6 +1388,234 @@ export class WorkspaceGitStatusReader {
       );
       return parseGitStatusEntries(stdout);
     });
+  }
+
+  /**
+   * On-demand read-only unified diff preview for a single changed file.
+   * Uses the same allowlisted sandbox GIT_DIR + `--no-ext-diff --no-textconv -c diff.external=`
+   * so untrusted repository diff drivers, textconv filters, or hooks can never execute.
+   */
+  async readDiff(cwd, options = {}) {
+    if (this.#disposed) return { state: "unavailable", reason: "git-failed" };
+    const filePath = normalizeRepoRelativeFilePath(options?.path);
+    if (!filePath) return { state: "unavailable", reason: "invalid-path" };
+    let directory;
+    try {
+      directory = await realpath(cwd);
+    } catch {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    const followActiveWorktree = options?.followActiveWorktree !== false;
+    const targetCwd =
+      typeof options?.targetCwd === "string" && options.targetCwd.length > 0
+        ? options.targetCwd
+        : null;
+    const kind = typeof options?.kind === "string" ? options.kind : "unstaged";
+
+    try {
+      const sessionLayout = await this.#resolveLayout(directory, false);
+      if (!sessionLayout) return { state: "not-repository" };
+      const scan = await this.#scanWorktrees(sessionLayout);
+      const { targetLayout } = await this.#resolveTargetWorktree(sessionLayout, scan, {
+        followActiveWorktree,
+        targetCwd,
+      });
+      const { root, gitDir, commonDir, canonGitDir } = targetLayout;
+      const gitCwd = targetLayout.canonGitDir === sessionLayout.canonGitDir ? directory : root;
+
+      if (kind === "untracked") {
+        const canonRoot = await normalizeCanonicalPath(root);
+        const absTarget = resolve(root, filePath);
+        const info = await lstat(absTarget);
+        if (!info.isFile()) {
+          return {
+            state: "ready",
+            path: filePath,
+            lines: [],
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            truncated: false,
+          };
+        }
+        const canonTarget = await normalizeCanonicalPath(absTarget);
+        if (!isInsideDir(canonTarget, canonRoot)) {
+          return { state: "unavailable", reason: "invalid-path" };
+        }
+        const fh = await open(absTarget, "r");
+        let buf;
+        let bytesRead = 0;
+        try {
+          buf = Buffer.allocUnsafe(MAX_DIFF_BYTES + 1);
+          const res = await fh.read(buf, 0, MAX_DIFF_BYTES + 1, 0);
+          bytesRead = res.bytesRead;
+        } finally {
+          await fh.close();
+        }
+        const slice = buf.subarray(0, bytesRead);
+        if (slice.includes(0)) {
+          return {
+            state: "ready",
+            path: filePath,
+            lines: [],
+            additions: 0,
+            deletions: 0,
+            binary: true,
+            truncated: false,
+          };
+        }
+        const byteTruncated = bytesRead > MAX_DIFF_BYTES;
+        const text = slice.subarray(0, Math.min(bytesRead, MAX_DIFF_BYTES)).toString("utf8");
+        const rawLines = text.split(/\r?\n/u);
+        if (rawLines.length > 0 && rawLines.at(-1) === "") rawLines.pop();
+        const capped = rawLines.slice(0, MAX_DIFF_LINES);
+        return {
+          state: "ready",
+          path: filePath,
+          lines: capped.map((line) => ({ type: "add", text: `+${line}` })),
+          additions: rawLines.length,
+          deletions: 0,
+          binary: false,
+          truncated: byteTruncated || rawLines.length > MAX_DIFF_LINES,
+        };
+      }
+
+      const [fastHead, configInfo] = await Promise.all([
+        readHeadFileFast(gitDir),
+        this.#resolveSanitizedConfig(gitCwd, gitDir, commonDir, false),
+      ]);
+      let headOid = null;
+      if (fastHead?.kind === "detached") {
+        headOid = fastHead.head;
+      } else if (fastHead?.kind === "branch") {
+        const refInfo = await this.#resolveBranchRefInfo(
+          gitCwd,
+          gitDir,
+          commonDir,
+          fastHead.branch,
+          false,
+        );
+        headOid = refInfo.head;
+      }
+
+      const diffArgs = [
+        "-c",
+        "diff.external=",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--unified=3",
+      ];
+      if (kind === "staged") {
+        diffArgs.push("--cached");
+      } else if (kind === "both") {
+        diffArgs.push(headOid ? "HEAD" : "--cached");
+      }
+      diffArgs.push("--", filePath);
+
+      const rawDiff = await this.#withPreparedSandbox(
+        canonGitDir,
+        commonDir,
+        headOid,
+        configInfo.body,
+        async (sandbox) => {
+          const { stdout } = await this.#runGit(diffArgs, {
+            GIT_DIR: sandbox,
+            GIT_WORK_TREE: root,
+            GIT_INDEX_FILE: join(gitDir, "index"),
+            GIT_OBJECT_DIRECTORY: join(commonDir, "objects"),
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: NULL_DEVICE,
+            GIT_ATTR_NOSYSTEM: "1",
+            GIT_ALLOW_PROTOCOL: "",
+          });
+          return stdout;
+        },
+      );
+      const byteTruncated = Buffer.byteLength(rawDiff, "utf8") > MAX_DIFF_BYTES;
+      const bounded = byteTruncated ? rawDiff.slice(0, MAX_DIFF_BYTES) : rawDiff;
+      const parsed = parseUnifiedDiff(bounded, MAX_DIFF_LINES);
+      return {
+        state: "ready",
+        path: filePath,
+        ...parsed,
+        truncated: parsed.truncated || byteTruncated,
+      };
+    } catch (error) {
+      if (isTimeoutError(error)) return { state: "unavailable", reason: "timeout" };
+      if (isMaxBufferError(error)) return { state: "unavailable", reason: "output-too-large" };
+      return { state: "unavailable", reason: "git-failed" };
+    }
+  }
+
+  /**
+   * On-demand read-only recent commits list for the active branch/worktree.
+   */
+  async readLog(cwd, options = {}) {
+    if (this.#disposed) return { state: "unavailable", reason: "git-failed" };
+    let directory;
+    try {
+      directory = await realpath(cwd);
+    } catch {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    const followActiveWorktree = options?.followActiveWorktree !== false;
+    const targetCwd =
+      typeof options?.targetCwd === "string" && options.targetCwd.length > 0
+        ? options.targetCwd
+        : null;
+    const rawLimit = Number(options?.limit);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(MAX_LOG_LIMIT, Math.floor(rawLimit)))
+      : DEFAULT_LOG_LIMIT;
+
+    try {
+      const sessionLayout = await this.#resolveLayout(directory, false);
+      if (!sessionLayout) return { state: "not-repository" };
+      const scan = await this.#scanWorktrees(sessionLayout);
+      const { targetLayout } = await this.#resolveTargetWorktree(sessionLayout, scan, {
+        followActiveWorktree,
+        targetCwd,
+      });
+      const gitCwd =
+        targetLayout.canonGitDir === sessionLayout.canonGitDir ? directory : targetLayout.root;
+      const { stdout } = await this.#runGit(
+        ["-C", gitCwd, "log", "-n", String(limit), "--format=%H%x00%h%x00%ct%x00%an%x00%s"],
+        {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: NULL_DEVICE,
+          GIT_ALLOW_PROTOCOL: "",
+        },
+      );
+      const commits = [];
+      for (const line of stdout.split(/\r?\n/u)) {
+        if (!line) continue;
+        const [hash, shortHash, rawTime, author, subject] = line.split("\0");
+        if (!hash) continue;
+        const parsedTime = Number(rawTime);
+        commits.push({
+          hash,
+          shortHash: shortHash || hash.slice(0, 7),
+          time: Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : null,
+          author: (author ?? "").trim() || null,
+          subject: (subject ?? "").trim() || "",
+        });
+      }
+      return { state: "ready", commits };
+    } catch (error) {
+      if (
+        error &&
+        typeof error === "object" &&
+        error.code === 128 &&
+        typeof error.stderr === "string" &&
+        error.stderr.includes("does not have any commits yet")
+      ) {
+        return { state: "ready", commits: [] };
+      }
+      if (isTimeoutError(error)) return { state: "unavailable", reason: "timeout" };
+      return { state: "unavailable", reason: "git-failed" };
+    }
   }
 }
 
@@ -1209,6 +1674,65 @@ export async function activate(ctx) {
       return { state: "unavailable", reason: "no-directory" };
     }
     return reader.readHead(cwd, {
+      followActiveWorktree,
+      targetCwd: targetCwd || null,
+    });
+  });
+
+  ctx.handle("gitDiff", async (params) => {
+    const cwd =
+      params && typeof params === "object" && typeof params.cwd === "string" ? params.cwd : "";
+    const filePath =
+      params && typeof params === "object" && typeof params.path === "string" ? params.path : "";
+    const kind =
+      params && typeof params === "object" && typeof params.kind === "string"
+        ? params.kind
+        : "unstaged";
+    const followActiveWorktree =
+      params && typeof params === "object" && typeof params.followActiveWorktree === "boolean"
+        ? params.followActiveWorktree
+        : true;
+    const targetCwd =
+      params && typeof params === "object" && typeof params.targetCwd === "string"
+        ? params.targetCwd
+        : "";
+    if (!cwd || cwd.length > MAX_CWD_LENGTH || cwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    if (targetCwd.length > MAX_CWD_LENGTH || targetCwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    return reader.readDiff(cwd, {
+      path: filePath,
+      kind,
+      followActiveWorktree,
+      targetCwd: targetCwd || null,
+    });
+  });
+
+  ctx.handle("gitLog", async (params) => {
+    const cwd =
+      params && typeof params === "object" && typeof params.cwd === "string" ? params.cwd : "";
+    const limit =
+      params && typeof params === "object" && typeof params.limit === "number"
+        ? params.limit
+        : DEFAULT_LOG_LIMIT;
+    const followActiveWorktree =
+      params && typeof params === "object" && typeof params.followActiveWorktree === "boolean"
+        ? params.followActiveWorktree
+        : true;
+    const targetCwd =
+      params && typeof params === "object" && typeof params.targetCwd === "string"
+        ? params.targetCwd
+        : "";
+    if (!cwd || cwd.length > MAX_CWD_LENGTH || cwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    if (targetCwd.length > MAX_CWD_LENGTH || targetCwd.includes("\0")) {
+      return { state: "unavailable", reason: "no-directory" };
+    }
+    return reader.readLog(cwd, {
+      limit,
       followActiveWorktree,
       targetCwd: targetCwd || null,
     });

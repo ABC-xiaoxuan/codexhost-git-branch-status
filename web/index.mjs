@@ -3,6 +3,7 @@ const DEFAULT_SETTINGS = {
   showAheadBehindInPill: true,
   includeUntracked: true,
   followActiveWorktree: true,
+  compactPill: false,
 };
 const VALID_POLL_OPTIONS = new Set(["5", "10", "30", "0"]);
 const DOM_OBSERVER_THROTTLE_MS = 80;
@@ -16,6 +17,8 @@ const SLOW_SCAN_MS = 3_000;
 const SLOW_BACKOFF_MIN_MS = 45_000;
 const SLOW_WARNING_MS = 2_500;
 const FOCUS_REFRESH_COOLDOWN_MS = 500;
+const DEFAULT_VISIBLE_FILES = 30;
+const RECENT_COMMITS_LIMIT = 5;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const COPY = {
@@ -36,7 +39,30 @@ const COPY = {
     untrackedSkipped: "Skipped (setting disabled)",
     conflicted: "Conflicted",
     changedFilesHeading: (n) => `Changed files (${n})`,
+    changedFilesFilteredHeading: (label, shown, total) => `${label} (${shown}/${total})`,
+    clearFilter: "All",
+    filterTip: "Click to filter changed files",
+    copyAllPaths: "Copy all changed file paths",
+    showAllFiles: (n) => `Show ${n} more`,
     moreFiles: (n) => `+${n} more changed file${n === 1 ? "" : "s"}`,
+    diffLoading: "Loading diff…",
+    diffEmpty: "No textual diff to preview.",
+    diffBinary: "Binary file — diff preview unavailable.",
+    diffFailed: "Unable to load diff preview.",
+    diffTruncated: "Preview truncated (capped at 200 lines / 64 KiB).",
+    diffToggleTip: "Click to toggle read-only diff preview",
+    copyDiff: "Copy diff",
+    recentCommits: "Recent commits",
+    commitsLoading: "Loading commits…",
+    commitsEmpty: "No commits yet.",
+    commitsFailed: "Unable to load commit history.",
+    openRemoteRepo: "Open repository in browser",
+    openRemoteBranch: "Open branch in browser",
+    stashBadge: (n) => `Stash ${n}`,
+    justNow: "now",
+    minutesAgo: (m) => `${m}m`,
+    hoursAgo: (h) => `${h}h`,
+    daysAgo: (d) => `${d}d`,
     unborn: "No commits yet",
     clean: "Working tree clean",
     changed: (n) => `${n} changed file${n === 1 ? "" : "s"}`,
@@ -87,7 +113,30 @@ const COPY = {
     untrackedSkipped: "已按设置跳过未跟踪扫描",
     conflicted: "冲突",
     changedFilesHeading: (n) => `变更文件（${n}）`,
+    changedFilesFilteredHeading: (label, shown, total) => `${label}（${shown}/${total}）`,
+    clearFilter: "全部",
+    filterTip: "点击按此状态筛选变更文件",
+    copyAllPaths: "复制全部变更文件路径",
+    showAllFiles: (n) => `展开其余 ${n} 个文件`,
     moreFiles: (n) => `其余 ${n} 个变更文件已折叠`,
+    diffLoading: "正在加载 Diff…",
+    diffEmpty: "无文本差异可预览。",
+    diffBinary: "二进制文件，不支持文本 Diff 预览。",
+    diffFailed: "无法加载 Diff 预览。",
+    diffTruncated: "预览已截断（上限 200 行 / 64 KiB）。",
+    diffToggleTip: "点击展开或收起只读 Diff 预览",
+    copyDiff: "复制 Diff",
+    recentCommits: "最近提交",
+    commitsLoading: "正在加载提交记录…",
+    commitsEmpty: "尚无提交记录。",
+    commitsFailed: "无法加载提交记录。",
+    openRemoteRepo: "在浏览器打开远端仓库",
+    openRemoteBranch: "在浏览器打开远端分支",
+    stashBadge: (n) => `Stash ${n}`,
+    justNow: "刚刚",
+    minutesAgo: (m) => `${m}m`,
+    hoursAgo: (h) => `${h}h`,
+    daysAgo: (d) => `${d}d`,
     unborn: "尚无提交",
     clean: "工作区干净",
     changed: (n) => `${n} 个改动文件`,
@@ -146,7 +195,87 @@ function normalizeSettings(raw) {
       typeof obj.followActiveWorktree === "boolean"
         ? obj.followActiveWorktree
         : DEFAULT_SETTINGS.followActiveWorktree,
+    compactPill:
+      typeof obj.compactPill === "boolean" ? obj.compactPill : DEFAULT_SETTINGS.compactPill,
   };
+}
+
+function formatRelativeCompact(timestampMs, copy) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return "";
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1_000));
+  if (diffSec < 60) return copy.justNow;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return copy.minutesAgo(mins);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return copy.hoursAgo(hours);
+  const days = Math.floor(hours / 24);
+  return copy.daysAgo(days);
+}
+
+/**
+ * Middle-truncate very long branch names while keeping both prefix hint and distinctive tail
+ * (e.g. `feature/codexhost-2026-worktree-switcher` -> `feature/…worktree-switcher`).
+ */
+function formatBranchPillLabel(branch, compact) {
+  if (typeof branch !== "string" || !branch) return branch;
+  const maxLen = compact ? 18 : 28;
+  if (branch.length <= maxLen) return branch;
+  const slash = branch.indexOf("/");
+  if (slash > 0 && slash <= 8) {
+    const prefix = branch.slice(0, slash + 1);
+    const tailLen = Math.max(6, maxLen - prefix.length - 1);
+    return `${prefix}…${branch.slice(-tailLen)}`;
+  }
+  const headLen = compact ? 4 : 6;
+  const tailLen = Math.max(6, maxLen - headLen - 1);
+  return `${branch.slice(0, headLen)}…${branch.slice(-tailLen)}`;
+}
+
+function matchesFileFilter(file, filter) {
+  if (!filter) return true;
+  if (filter === "staged") return file.kind === "staged" || file.kind === "both";
+  if (filter === "unstaged") return file.kind === "unstaged" || file.kind === "both";
+  if (filter === "untracked") return file.kind === "untracked";
+  if (filter === "conflicted") return file.kind === "conflicted";
+  return true;
+}
+
+function createExternalLinkIcon() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const p1 = document.createElementNS(SVG_NS, "path");
+  p1.setAttribute("d", "M9.5 3h3.5v3.5M13 3 7.5 8.5");
+  const p2 = document.createElementNS(SVG_NS, "path");
+  p2.setAttribute("d", "M6.5 4.25H4A1.25 1.25 0 0 0 2.75 5.5v6.5A1.25 1.25 0 0 0 4 13.25h6.5a1.25 1.25 0 0 0 1.25-1.25V9.5");
+  svg.append(p1, p2);
+  return svg;
+}
+
+function createChevronIcon(expanded) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", expanded ? "M4 6l4 4 4-4" : "M6 4l4 4-4 4");
+  svg.append(path);
+  return svg;
 }
 
 function createBranchIcon() {
@@ -269,18 +398,22 @@ function formatSyncCompact(ready) {
 
 function computePillFingerprint(status, settings, copy) {
   const ready = status.state === "ready" ? status : null;
-  const label =
+  const rawLabel =
     ready?.branch ?? (ready ? `HEAD · ${(ready.head ?? "").slice(0, 7) || "—"}` : copy.unavailable);
-  const syncText = ready && settings.showAheadBehindInPill ? formatSyncCompact(ready) : "";
+  const displayLabel = ready?.branch ? formatBranchPillLabel(ready.branch, settings.compactPill) : rawLabel;
+  const syncText =
+    ready && settings.showAheadBehindInPill && !settings.compactPill ? formatSyncCompact(ready) : "";
   const opText = ready?.operation ? (copy.ops[ready.operation] ?? ready.operation.toUpperCase()) : "";
   return JSON.stringify([
     copy.lang,
     status.state,
     status.reason ?? "",
-    label,
+    rawLabel,
+    displayLabel,
+    Boolean(settings.compactPill),
     Boolean(ready?.isWorktree),
     Boolean(ready?.autoFollowedWorktree),
-    ready?.namedLinkedWorktreeCount ?? 0,
+    settings.compactPill ? 0 : (ready?.namedLinkedWorktreeCount ?? 0),
     opText,
     syncText,
     ready?.changedFiles ?? 0,
@@ -288,7 +421,7 @@ function computePillFingerprint(status, settings, copy) {
   ]);
 }
 
-function computePopoverFingerprint(status, copy, pinnedWorktreeTarget) {
+function computePopoverFingerprint(status, copy, uiState) {
   const ready = status.state === "ready" ? status : null;
   return JSON.stringify([
     copy.lang,
@@ -298,13 +431,30 @@ function computePopoverFingerprint(status, copy, pinnedWorktreeTarget) {
     ready?.relativeCwd ?? "",
     ready?.branch ?? "",
     ready?.head ?? "",
+    ready?.headSubject ?? "",
+    ready?.headCommitTime ?? null,
     ready?.upstream ?? "",
     ready?.ahead ?? null,
     ready?.behind ?? null,
+    ready?.remoteRepoUrl ?? "",
+    ready?.remoteBranchUrl ?? "",
+    ready?.stashCount ?? 0,
     Boolean(ready?.isWorktree),
     Boolean(ready?.autoFollowedWorktree),
     Boolean(ready?.pinnedWorktree),
-    pinnedWorktreeTarget ?? "",
+    uiState.pinnedWorktreeTarget ?? "",
+    uiState.activeFileFilter ?? "",
+    Boolean(uiState.filesExpanded),
+    uiState.expandedDiffPath ?? "",
+    uiState.diffState?.key ?? "",
+    Boolean(uiState.diffState?.loading),
+    uiState.diffState?.result?.state ?? "",
+    uiState.diffState?.result?.lines?.length ?? -1,
+    Boolean(uiState.commitsOpen),
+    uiState.commitsState?.key ?? "",
+    Boolean(uiState.commitsState?.loading),
+    uiState.commitsState?.result?.state ?? "",
+    uiState.commitsState?.result?.commits?.length ?? -1,
     ready?.operation ?? "",
     ready?.includeUntracked !== false,
     (ready?.durationMs ?? 0) >= SLOW_WARNING_MS,
@@ -597,6 +747,14 @@ export function activate(api) {
   let lastPopoverKey = null;
   let lastHeadFingerprint = null;
   let pinnedWorktreeTarget = null; // null = auto, "__main__" = session repo, or worktree root path
+  let activeFileFilter = null; // null | "staged" | "unstaged" | "untracked" | "conflicted"
+  let filesExpanded = false;
+  let expandedDiffPath = null;
+  let diffState = null; // { key, loading, result }
+  let diffRequestToken = 0;
+  let commitsOpen = false;
+  let commitsState = null; // { key, loading, result }
+  let commitsRequestToken = 0;
   let pollTimer = null;
   let headProbeTimer = null;
   let headProbeInFlight = false;
@@ -678,12 +836,24 @@ export function activate(api) {
     }, ms);
   };
 
+  const resetPopoverUiState = (clearFilter = true) => {
+    if (clearFilter) activeFileFilter = null;
+    filesExpanded = false;
+    expandedDiffPath = null;
+    diffState = null;
+    diffRequestToken++;
+    commitsOpen = false;
+    commitsState = null;
+    commitsRequestToken++;
+  };
+
   const closePopover = (restoreFocus = false) => {
     const wasOpen = popoverOpen;
     popoverOpen = false;
     lastPopoverKey = null;
     popoverCheckedEl = null;
     popoverRefreshBtnEl = null;
+    resetPopoverUiState(true);
     clearCopyTimers();
     if (popoverEl) {
       popoverEl.remove();
@@ -708,12 +878,12 @@ export function activate(api) {
     }
   };
 
-  const createCopyButton = (valueToCopy, copy) => {
+  const createCopyButton = (valueToCopy, copy, labelOverride = null) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "cx-git-ext-copy";
-    btn.setAttribute("aria-label", `${copy.copy}: ${valueToCopy}`);
-    btn.title = copy.copy;
+    btn.setAttribute("aria-label", labelOverride ?? `${copy.copy}: ${valueToCopy}`);
+    btn.title = labelOverride ?? copy.copy;
     btn.append(createCopyIcon(false));
     btn.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -726,13 +896,83 @@ export function activate(api) {
           copyTimers.delete(timer);
           if (!btn.isConnected) return;
           delete btn.dataset.copied;
-          btn.title = copy.copy;
+          btn.title = labelOverride ?? copy.copy;
           btn.replaceChildren(createCopyIcon(false));
         }, 1_400);
         copyTimers.add(timer);
       });
     });
     return btn;
+  };
+
+  const createExternalLink = (href, label) => {
+    const link = document.createElement("a");
+    link.className = "cx-git-ext-extlink";
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", label);
+    link.title = label;
+    link.append(createExternalLinkIcon());
+    return link;
+  };
+
+  const loadFileDiff = async (file, ready) => {
+    const session = currentSession;
+    if (!session || session.isRemote || !session.cwd) return;
+    const key = `${ready.root}:${ready.head ?? ""}:${file.path}:${file.kind}`;
+    const token = ++diffRequestToken;
+    diffState = { key, loading: true, result: null };
+    renderPopover();
+    try {
+      const result = await api.backend.invoke("gitDiff", {
+        cwd: session.cwd,
+        path: file.path,
+        kind: file.kind,
+        followActiveWorktree: settings.followActiveWorktree,
+        ...(pinnedWorktreeTarget ? { targetCwd: pinnedWorktreeTarget } : {}),
+      });
+      if (disposed || api.signal.aborted || token !== diffRequestToken) return;
+      diffState = {
+        key,
+        loading: false,
+        result: result && typeof result === "object" ? result : { state: "unavailable", reason: "git-failed" },
+      };
+    } catch {
+      if (disposed || api.signal.aborted || token !== diffRequestToken) return;
+      diffState = { key, loading: false, result: { state: "unavailable", reason: "git-failed" } };
+    }
+    if (popoverOpen) renderPopover();
+  };
+
+  const loadRecentCommits = async (ready) => {
+    const session = currentSession;
+    if (!session || session.isRemote || !session.cwd) return;
+    const key = `${ready.root}:${ready.head ?? ""}`;
+    if (commitsState && commitsState.key === key && !commitsState.loading && commitsState.result?.state === "ready") {
+      return;
+    }
+    const token = ++commitsRequestToken;
+    commitsState = { key, loading: true, result: null };
+    renderPopover();
+    try {
+      const result = await api.backend.invoke("gitLog", {
+        cwd: session.cwd,
+        limit: RECENT_COMMITS_LIMIT,
+        followActiveWorktree: settings.followActiveWorktree,
+        ...(pinnedWorktreeTarget ? { targetCwd: pinnedWorktreeTarget } : {}),
+      });
+      if (disposed || api.signal.aborted || token !== commitsRequestToken) return;
+      commitsState = {
+        key,
+        loading: false,
+        result: result && typeof result === "object" ? result : { state: "unavailable", reason: "git-failed" },
+      };
+    } catch {
+      if (disposed || api.signal.aborted || token !== commitsRequestToken) return;
+      commitsState = { key, loading: false, result: { state: "unavailable", reason: "git-failed" } };
+    }
+    if (popoverOpen) renderPopover();
   };
 
   const updatePopoverFooterInPlace = (status, copy) => {
@@ -755,7 +995,30 @@ export function activate(api) {
     }
     const copy = getCopy();
     const status = statusState.value;
-    const nextKey = computePopoverFingerprint(status, copy, pinnedWorktreeTarget);
+    const ready = status.state === "ready" ? status : null;
+
+    // Auto-clear filter if the filtered category dropped to 0 on refresh.
+    if (ready && activeFileFilter) {
+      const countsByFilter = {
+        staged: ready.staged,
+        unstaged: ready.unstaged,
+        untracked: ready.untracked,
+        conflicted: ready.conflicted,
+      };
+      if (!countsByFilter[activeFileFilter]) {
+        activeFileFilter = null;
+      }
+    }
+
+    const nextKey = computePopoverFingerprint(status, copy, {
+      pinnedWorktreeTarget,
+      activeFileFilter,
+      filesExpanded,
+      expandedDiffPath,
+      diffState,
+      commitsOpen,
+      commitsState,
+    });
 
     // Fast path: popover body unchanged; update only timestamp & busy state in place to keep scroll & focus intact.
     if (popoverEl && popoverEl.isConnected && nextKey === lastPopoverKey) {
@@ -765,7 +1028,6 @@ export function activate(api) {
     lastPopoverKey = nextKey;
     clearCopyTimers();
 
-    const ready = status.state === "ready" ? status : null;
     const label =
       ready?.branch ?? (ready ? `HEAD · ${(ready.head ?? "").slice(0, 7) || "—"}` : copy.unavailable);
 
@@ -786,7 +1048,7 @@ export function activate(api) {
     title.textContent = copy.details;
     header.append(title);
 
-    if (ready && (ready.isWorktree || ready.operation || ready.conflicted > 0)) {
+    if (ready && (ready.isWorktree || ready.operation || ready.conflicted > 0 || ready.stashCount > 0)) {
       const badges = document.createElement("span");
       badges.className = "cx-git-ext-header-badges";
       if (ready.isWorktree) {
@@ -805,6 +1067,12 @@ export function activate(api) {
         op.textContent = copy.ops[ready.operation] ?? ready.operation.toUpperCase();
         badges.append(op);
       }
+      if (ready.stashCount > 0) {
+        const st = document.createElement("span");
+        st.className = "cx-git-ext-badge cx-git-ext-badge--stash";
+        st.textContent = copy.stashBadge(ready.stashCount);
+        badges.append(st);
+      }
       if (ready.conflicted > 0) {
         const cf = document.createElement("span");
         cf.className = "cx-git-ext-badge cx-git-ext-badge--conflict";
@@ -818,11 +1086,24 @@ export function activate(api) {
     if (ready) {
       const dl = document.createElement("dl");
       const metaRows = [
-        { name: copy.branch, value: label, copyValue: ready.branch ?? ready.head ?? undefined },
+        {
+          name: copy.branch,
+          value: label,
+          copyValue: ready.branch ?? ready.head ?? undefined,
+          extUrl: ready.remoteBranchUrl || undefined,
+          extLabel: copy.openRemoteBranch,
+        },
         ...(ready.head
           ? [{ name: copy.commit, value: ready.head.slice(0, 10), copyValue: ready.head, mono: true }]
           : []),
-        { name: copy.root, value: ready.root, copyValue: ready.root, mono: true },
+        {
+          name: copy.root,
+          value: ready.root,
+          copyValue: ready.root,
+          mono: true,
+          extUrl: ready.remoteRepoUrl || undefined,
+          extLabel: copy.openRemoteRepo,
+        },
         ...(ready.relativeCwd
           ? [{ name: copy.subdir, value: ready.relativeCwd, mono: true }]
           : []),
@@ -849,6 +1130,9 @@ export function activate(api) {
         val.className = item.mono ? "cx-git-ext-value cx-git-ext-value--mono" : "cx-git-ext-value";
         val.textContent = item.value;
         dd.append(val);
+        if (item.extUrl) {
+          dd.append(createExternalLink(item.extUrl, item.extLabel));
+        }
         if (item.copyValue) {
           dd.append(createCopyButton(item.copyValue, copy));
         }
@@ -857,26 +1141,62 @@ export function activate(api) {
       }
       popoverEl.append(dl);
 
+      if (ready.headSubject) {
+        const commitRow = document.createElement("div");
+        commitRow.className = "cx-git-ext-last-commit";
+        const subj = document.createElement("span");
+        subj.className = "cx-git-ext-last-commit-subject";
+        subj.textContent = ready.headSubject;
+        subj.title = ready.headSubject;
+        commitRow.append(subj);
+        const relTime =
+          typeof ready.headCommitTime === "number"
+            ? formatRelativeCompact(ready.headCommitTime * 1_000, copy)
+            : "";
+        if (relTime) {
+          const timeSpan = document.createElement("span");
+          timeSpan.className = "cx-git-ext-rel-time";
+          timeSpan.textContent = relTime;
+          commitRow.append(timeSpan);
+        }
+        popoverEl.append(commitRow);
+      }
+
       const stats = document.createElement("div");
       stats.className = "cx-git-ext-stats";
       const statDefs = [
-        { label: copy.staged, value: String(ready.staged) },
-        { label: copy.unstaged, value: String(ready.unstaged) },
+        { key: "staged", label: copy.staged, count: ready.staged, value: String(ready.staged) },
+        { key: "unstaged", label: copy.unstaged, count: ready.unstaged, value: String(ready.unstaged) },
         {
+          key: "untracked",
           label: copy.untracked,
+          count: ready.includeUntracked === false ? 0 : ready.untracked,
           value: ready.includeUntracked === false ? "—" : String(ready.untracked),
           title: ready.includeUntracked === false ? copy.untrackedSkipped : undefined,
         },
         {
+          key: "conflicted",
           label: copy.conflicted,
+          count: ready.conflicted,
           value: String(ready.conflicted),
           conflict: ready.conflicted > 0,
         },
       ];
       for (const s of statDefs) {
-        const box = document.createElement("div");
+        const box = document.createElement("button");
+        box.type = "button";
         box.className = s.conflict ? "cx-git-ext-stat cx-git-ext-stat--conflict" : "cx-git-ext-stat";
-        if (s.title) box.title = s.title;
+        const isActive = activeFileFilter === s.key;
+        const canFilter = s.count > 0 && Array.isArray(ready.files) && ready.files.length > 0;
+        box.disabled = !canFilter && !isActive;
+        box.setAttribute("aria-pressed", String(isActive));
+        if (isActive) box.dataset.active = "true";
+        box.title = s.title ?? (canFilter ? copy.filterTip : "");
+        box.addEventListener("click", () => {
+          activeFileFilter = activeFileFilter === s.key ? null : s.key;
+          filesExpanded = false;
+          renderPopover();
+        });
         const num = document.createElement("span");
         num.className = "cx-git-ext-stat-num";
         num.textContent = s.value;
@@ -906,6 +1226,7 @@ export function activate(api) {
           autoBtn.addEventListener("click", () => {
             pinnedWorktreeTarget = null;
             lastHeadFingerprint = null;
+            resetPopoverUiState(true);
             void fetchStatus({ forceRefresh: true });
           });
           wtHeading.append(autoBtn);
@@ -959,16 +1280,27 @@ export function activate(api) {
             mainPart.append(tmpTag);
           }
 
+          const rightPart = document.createElement("span");
+          rightPart.className = "cx-git-ext-wt-meta";
           const dirSpan = document.createElement("span");
           dirSpan.className = "cx-git-ext-wt-dir";
           dirSpan.textContent = wt.name;
-          btn.append(mainPart, dirSpan);
+          rightPart.append(dirSpan);
+          const wtRel = formatRelativeCompact(wt.activityMs, copy);
+          if (wtRel) {
+            const timeEl = document.createElement("span");
+            timeEl.className = "cx-git-ext-rel-time";
+            timeEl.textContent = wtRel;
+            rightPart.append(timeEl);
+          }
+          btn.append(mainPart, rightPart);
 
           btn.addEventListener("click", () => {
             const nextTarget = wt.isMain ? "__main__" : wt.path;
             if (wt.active && pinnedWorktreeTarget === nextTarget) return;
             pinnedWorktreeTarget = nextTarget;
             lastHeadFingerprint = null;
+            resetPopoverUiState(true);
             void fetchStatus({ forceRefresh: true });
           });
 
@@ -979,32 +1311,176 @@ export function activate(api) {
         popoverEl.append(wtSection);
       }
 
-      const files = Array.isArray(ready.files) ? ready.files : [];
-      if (files.length > 0) {
+      const allFiles = Array.isArray(ready.files) ? ready.files : [];
+      if (allFiles.length > 0) {
+        const filteredFiles = activeFileFilter
+          ? allFiles.filter((f) => matchesFileFilter(f, activeFileFilter))
+          : allFiles;
+        const visibleFiles = filesExpanded
+          ? filteredFiles
+          : filteredFiles.slice(0, DEFAULT_VISIBLE_FILES);
+        const hiddenByCollapse = Math.max(0, filteredFiles.length - visibleFiles.length);
+
         const section = document.createElement("div");
         section.className = "cx-git-ext-files-section";
         const heading = document.createElement("div");
         heading.className = "cx-git-ext-files-heading";
-        heading.textContent = copy.changedFilesHeading(ready.changedFiles);
+        const headingTitle = document.createElement("span");
+        if (activeFileFilter) {
+          const filterLabel =
+            activeFileFilter === "staged"
+              ? copy.staged
+              : activeFileFilter === "unstaged"
+                ? copy.unstaged
+                : activeFileFilter === "untracked"
+                  ? copy.untracked
+                  : copy.conflicted;
+          headingTitle.textContent = copy.changedFilesFilteredHeading(
+            filterLabel,
+            filteredFiles.length,
+            ready.changedFiles,
+          );
+        } else {
+          headingTitle.textContent = copy.changedFilesHeading(ready.changedFiles);
+        }
+        heading.append(headingTitle);
+
+        const headingActions = document.createElement("span");
+        headingActions.className = "cx-git-ext-heading-actions";
+        if (activeFileFilter) {
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "cx-git-ext-wt-auto-btn";
+          clearBtn.textContent = copy.clearFilter;
+          clearBtn.addEventListener("click", () => {
+            activeFileFilter = null;
+            renderPopover();
+          });
+          headingActions.append(clearBtn);
+        }
+        if (filteredFiles.length > 0) {
+          const allPathsText = filteredFiles.map((f) => f.path).join("\n");
+          const copyAllBtn = createCopyButton(allPathsText, copy, copy.copyAllPaths);
+          copyAllBtn.classList.add("cx-git-ext-copy-all");
+          headingActions.append(copyAllBtn);
+        }
+        heading.append(headingActions);
         section.append(heading);
 
         const list = document.createElement("ul");
         list.className = "cx-git-ext-files";
-        for (const file of files) {
+        for (const file of visibleFiles) {
           const li = document.createElement("li");
-          li.className = "cx-git-ext-file";
+          li.className = "cx-git-ext-file-item";
+
+          const row = document.createElement("div");
+          row.className = "cx-git-ext-file";
+          const isDiffOpen = expandedDiffPath === file.path;
+          if (isDiffOpen) row.dataset.expanded = "true";
+          row.title = copy.diffToggleTip;
+
           const code = document.createElement("span");
           code.className = `cx-git-ext-file-code cx-git-ext-file-code--${file.kind || "unstaged"}`;
           code.textContent = file.code;
           const displayPath = file.origPath ? `${file.origPath} → ${file.path}` : file.path;
+          const pathBtn = document.createElement("button");
+          pathBtn.type = "button";
+          pathBtn.className = "cx-git-ext-file-btn";
+          pathBtn.setAttribute("aria-expanded", String(isDiffOpen));
+          pathBtn.title = `${displayPath} — ${copy.diffToggleTip}`;
           const pathSpan = document.createElement("span");
           pathSpan.className = "cx-git-ext-file-path";
           pathSpan.textContent = displayPath;
-          pathSpan.title = displayPath;
-          li.append(code, pathSpan, createCopyButton(file.path, copy));
+          pathBtn.append(code, pathSpan);
+          pathBtn.addEventListener("click", () => {
+            if (expandedDiffPath === file.path) {
+              expandedDiffPath = null;
+              diffRequestToken++;
+              renderPopover();
+              return;
+            }
+            expandedDiffPath = file.path;
+            void loadFileDiff(file, ready);
+          });
+
+          row.append(pathBtn, createCopyButton(file.path, copy));
+          li.append(row);
+
+          if (isDiffOpen) {
+            const drawer = document.createElement("div");
+            drawer.className = "cx-git-ext-diff-drawer";
+            const expectedKey = `${ready.root}:${ready.head ?? ""}:${file.path}:${file.kind}`;
+            if (!diffState || diffState.key !== expectedKey || diffState.loading) {
+              const loading = document.createElement("div");
+              loading.className = "cx-git-ext-diff-note";
+              loading.textContent = copy.diffLoading;
+              drawer.append(loading);
+            } else if (diffState.result?.state !== "ready") {
+              const err = document.createElement("div");
+              err.className = "cx-git-ext-diff-note";
+              err.textContent = copy.diffFailed;
+              drawer.append(err);
+            } else if (diffState.result.binary) {
+              const bin = document.createElement("div");
+              bin.className = "cx-git-ext-diff-note";
+              bin.textContent = copy.diffBinary;
+              drawer.append(bin);
+            } else if (!Array.isArray(diffState.result.lines) || diffState.result.lines.length === 0) {
+              const empty = document.createElement("div");
+              empty.className = "cx-git-ext-diff-note";
+              empty.textContent = copy.diffEmpty;
+              drawer.append(empty);
+            } else {
+              const bar = document.createElement("div");
+              bar.className = "cx-git-ext-diff-bar";
+              const counts = document.createElement("span");
+              counts.className = "cx-git-ext-diff-counts";
+              const addSpan = document.createElement("span");
+              addSpan.className = "cx-git-ext-diff-add";
+              addSpan.textContent = `+${diffState.result.additions ?? 0}`;
+              const delSpan = document.createElement("span");
+              delSpan.className = "cx-git-ext-diff-del";
+              delSpan.textContent = `-${diffState.result.deletions ?? 0}`;
+              counts.append(addSpan, delSpan);
+              const rawDiffText = diffState.result.lines.map((l) => l.text).join("\n");
+              bar.append(counts, createCopyButton(rawDiffText, copy, copy.copyDiff));
+              drawer.append(bar);
+
+              const pre = document.createElement("pre");
+              pre.className = "cx-git-ext-diff-code";
+              for (const line of diffState.result.lines) {
+                const lineEl = document.createElement("div");
+                lineEl.className = `cx-git-ext-diff-line cx-git-ext-diff-line--${line.type || "ctx"}`;
+                lineEl.textContent = line.text;
+                pre.append(lineEl);
+              }
+              drawer.append(pre);
+
+              if (diffState.result.truncated) {
+                const trunc = document.createElement("div");
+                trunc.className = "cx-git-ext-diff-note";
+                trunc.textContent = copy.diffTruncated;
+                drawer.append(trunc);
+              }
+            }
+            li.append(drawer);
+          }
+
           list.append(li);
         }
         section.append(list);
+
+        if (hiddenByCollapse > 0) {
+          const expandBtn = document.createElement("button");
+          expandBtn.type = "button";
+          expandBtn.className = "cx-git-ext-expand-btn";
+          expandBtn.textContent = copy.showAllFiles(hiddenByCollapse);
+          expandBtn.addEventListener("click", () => {
+            filesExpanded = true;
+            renderPopover();
+          });
+          section.append(expandBtn);
+        }
 
         if (typeof ready.filesTruncated === "number" && ready.filesTruncated > 0) {
           const more = document.createElement("div");
@@ -1022,6 +1498,71 @@ export function activate(api) {
               ? copy.clean
               : copy.changed(ready.changedFiles);
         popoverEl.append(summary);
+      }
+
+      if (ready.head !== null) {
+        const logSection = document.createElement("div");
+        logSection.className = "cx-git-ext-log-section";
+        const logToggle = document.createElement("button");
+        logToggle.type = "button";
+        logToggle.className = "cx-git-ext-log-toggle";
+        logToggle.setAttribute("aria-expanded", String(commitsOpen));
+        logToggle.append(createChevronIcon(commitsOpen), document.createTextNode(copy.recentCommits));
+        logToggle.addEventListener("click", () => {
+          commitsOpen = !commitsOpen;
+          if (commitsOpen) {
+            void loadRecentCommits(ready);
+          }
+          renderPopover();
+        });
+        logSection.append(logToggle);
+
+        if (commitsOpen) {
+          const expectedLogKey = `${ready.root}:${ready.head ?? ""}`;
+          if (!commitsState || commitsState.key !== expectedLogKey || commitsState.loading) {
+            const loading = document.createElement("div");
+            loading.className = "cx-git-ext-diff-note";
+            loading.textContent = copy.commitsLoading;
+            logSection.append(loading);
+          } else if (commitsState.result?.state !== "ready") {
+            const err = document.createElement("div");
+            err.className = "cx-git-ext-diff-note";
+            err.textContent = copy.commitsFailed;
+            logSection.append(err);
+          } else if (!Array.isArray(commitsState.result.commits) || commitsState.result.commits.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "cx-git-ext-diff-note";
+            empty.textContent = copy.commitsEmpty;
+            logSection.append(empty);
+          } else {
+            const ul = document.createElement("ul");
+            ul.className = "cx-git-ext-commits";
+            for (const c of commitsState.result.commits) {
+              const li = document.createElement("li");
+              li.className = "cx-git-ext-commit-row";
+              const sha = document.createElement("span");
+              sha.className = "cx-git-ext-commit-sha";
+              sha.textContent = c.shortHash;
+              const subj = document.createElement("span");
+              subj.className = "cx-git-ext-commit-subj";
+              subj.textContent = c.subject;
+              subj.title = c.author ? `${c.subject} (${c.author})` : c.subject;
+              li.append(sha, subj);
+              const cTime =
+                typeof c.time === "number" ? formatRelativeCompact(c.time * 1_000, copy) : "";
+              if (cTime) {
+                const tSpan = document.createElement("span");
+                tSpan.className = "cx-git-ext-rel-time";
+                tSpan.textContent = cTime;
+                li.append(tSpan);
+              }
+              li.append(createCopyButton(c.hash, copy));
+              ul.append(li);
+            }
+            logSection.append(ul);
+          }
+        }
+        popoverEl.append(logSection);
       }
 
       if (typeof ready.durationMs === "number" && ready.durationMs >= SLOW_WARNING_MS) {
@@ -1107,12 +1648,14 @@ export function activate(api) {
     lastPillKey = nextPillKey;
 
     const ready = status.state === "ready" ? status : null;
-    const label =
+    const rawLabel =
       ready?.branch ?? (ready ? `HEAD · ${(ready.head ?? "").slice(0, 7) || "—"}` : copy.unavailable);
-    const syncText = ready && settings.showAheadBehindInPill ? formatSyncCompact(ready) : "";
+    const displayLabel = ready?.branch ? formatBranchPillLabel(ready.branch, settings.compactPill) : rawLabel;
+    const syncText =
+      ready && settings.showAheadBehindInPill && !settings.compactPill ? formatSyncCompact(ready) : "";
     const opText = ready?.operation ? (copy.ops[ready.operation] ?? ready.operation.toUpperCase()) : "";
 
-    const tooltipParts = [label];
+    const tooltipParts = [rawLabel];
     if (ready?.isWorktree) {
       tooltipParts.push(
         ready.autoFollowedWorktree ? `${copy.worktree} (${copy.autoFollowed})` : copy.worktree,
@@ -1129,10 +1672,12 @@ export function activate(api) {
     if (opText) tooltipParts.push(opText);
     if (syncText) tooltipParts.push(syncText);
     if (ready && ready.changedFiles > 0) tooltipParts.push(copy.changed(ready.changedFiles));
+    if (ready && ready.stashCount > 0) tooltipParts.push(copy.stashBadge(ready.stashCount));
 
     const anchor = document.createElement("span");
     anchor.className = "cx-git-ext-anchor";
     anchor.dataset.composerStat = "codexhost-git-ext";
+    if (settings.compactPill) anchor.dataset.compact = "true";
 
     const button = document.createElement("button");
     button.type = "button";
@@ -1145,7 +1690,7 @@ export function activate(api) {
     button.append(createBranchIcon());
     const labelEl = document.createElement("span");
     labelEl.className = "cx-git-ext-label";
-    labelEl.textContent = label;
+    labelEl.textContent = displayLabel;
     button.append(labelEl);
 
     if (ready?.isWorktree) {
@@ -1155,7 +1700,7 @@ export function activate(api) {
         : "cx-git-ext-badge cx-git-ext-badge--wt";
       wtEl.textContent = "WT";
       button.append(wtEl);
-    } else if (ready && ready.namedLinkedWorktreeCount > 0) {
+    } else if (ready && !settings.compactPill && ready.namedLinkedWorktreeCount > 0) {
       const moreWtEl = document.createElement("span");
       moreWtEl.className = "cx-git-ext-badge cx-git-ext-badge--wt-more";
       moreWtEl.textContent = `+${ready.namedLinkedWorktreeCount} WT`;
@@ -1411,7 +1956,10 @@ export function activate(api) {
     ) {
       lastHeadFingerprint = null;
       void fetchStatus({ forceRefresh: true });
-    } else if (previous.showAheadBehindInPill !== next.showAheadBehindInPill) {
+    } else if (
+      previous.showAheadBehindInPill !== next.showAheadBehindInPill ||
+      previous.compactPill !== next.compactPill
+    ) {
       render();
     }
   };

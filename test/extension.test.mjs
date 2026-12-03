@@ -9,6 +9,8 @@ import {
   activate as activateBackend,
   parseGitBranchRef,
   parseGitStatusEntries,
+  parseRemoteWebUrl,
+  parseUnifiedDiff,
   WorkspaceGitStatusReader,
 } from "../backend/index.mjs";
 import { activate as activateWeb } from "../web/index.mjs";
@@ -46,7 +48,7 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "git-branch-status");
-  assert.equal(manifest.version, "0.3.3");
+  assert.equal(manifest.version, "0.4.0");
   assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
@@ -56,10 +58,16 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   assert.equal(manifest.web.style, "web/style.css");
   assert.equal(manifest.backend.entry, "backend/index.mjs");
   assert.notEqual(manifest.web.entry, manifest.backend.entry);
-  assert.ok(Array.isArray(manifest.settingsSchema) && manifest.settingsSchema.length === 4);
+  assert.ok(Array.isArray(manifest.settingsSchema) && manifest.settingsSchema.length === 5);
   assert.deepEqual(
     manifest.settingsSchema.map((f) => f.key),
-    ["pollIntervalSec", "showAheadBehindInPill", "includeUntracked", "followActiveWorktree"],
+    [
+      "pollIntervalSec",
+      "showAheadBehindInPill",
+      "includeUntracked",
+      "followActiveWorktree",
+      "compactPill",
+    ],
   );
   assert.ok(existsSync(join(EXT_ROOT, manifest.icon)), "icon file must exist");
   const iconBytes = readFileSync(join(EXT_ROOT, manifest.icon));
@@ -1402,6 +1410,386 @@ test("web frontend clears stale worktree pin on deletion, coalesces visibilitych
     document.querySelector(".cx-git-ext-refresh").click();
     await new Promise((r) => setTimeout(r, 30));
     assert.match(document.querySelector(".cx-git-ext-panel").textContent, /2 MiB/);
+
+    controller.abort();
+    dispose?.();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
+    dom.window.close();
+  }
+});
+
+test("backend v0.4.0 reads commit summary, stash count, remote URLs, sandboxed diff (no ext-diff/textconv), and recent log", async (t) => {
+  // Unit tests for parseRemoteWebUrl security & host templates.
+  assert.deepEqual(parseRemoteWebUrl("git@github.com:ABC-xiaoxuan/ch-context.git", "feat/ui"), {
+    repoUrl: "https://github.com/ABC-xiaoxuan/ch-context",
+    branchUrl: "https://github.com/ABC-xiaoxuan/ch-context/tree/feat/ui",
+  });
+  assert.deepEqual(parseRemoteWebUrl("https://gitlab.com/org/repo.git", "main"), {
+    repoUrl: "https://gitlab.com/org/repo",
+    branchUrl: "https://gitlab.com/org/repo/-/tree/main",
+  });
+  assert.deepEqual(parseRemoteWebUrl("ssh://git@bitbucket.org/team/app.git", "dev"), {
+    repoUrl: "https://bitbucket.org/team/app",
+    branchUrl: "https://bitbucket.org/team/app/src/dev",
+  });
+  assert.deepEqual(parseRemoteWebUrl("javascript:alert(1)", "main"), {
+    repoUrl: null,
+    branchUrl: null,
+  });
+  assert.deepEqual(parseRemoteWebUrl("https://user:secret@github.com/a/b.git", "main"), {
+    repoUrl: null,
+    branchUrl: null,
+  });
+  assert.deepEqual(parseRemoteWebUrl("file:///etc/passwd", "main"), {
+    repoUrl: null,
+    branchUrl: null,
+  });
+
+  // Unit test for parseUnifiedDiff.
+  const diffParsed = parseUnifiedDiff(
+    "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n",
+  );
+  assert.equal(diffParsed.additions, 1);
+  assert.equal(diffParsed.deletions, 1);
+  assert.equal(diffParsed.binary, false);
+  assert.equal(diffParsed.lines.length, 4);
+
+  const { root, git } = createRepoFixture(t);
+  const helperRoot = mkdtempSync(join(tmpdir(), "codexhost-git-ext-diffsec-"));
+  t.after(() => rmSync(helperRoot, { recursive: true, force: true }));
+  const marker = join(helperRoot, "diff-driver-executed");
+  const markerScript = join(helperRoot, "mark.mjs");
+  writeFileSync(
+    markerScript,
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(marker)}, "executed");`,
+  );
+  const command = `'${process.execPath.replaceAll("\\", "/")}' '${markerScript.replaceAll("\\", "/")}'`;
+
+  const handlers = new Map();
+  const disposeBackend = await activateBackend({
+    extensionId: "git-branch-status",
+    extensionDir: EXT_ROOT,
+    dataDir: join(helperRoot, "data"),
+    readSettings: async () => ({}),
+    writeSettings: async (v) => v,
+    handle: (method, fn) => handlers.set(method, fn),
+  });
+  t.after(() => disposeBackend?.());
+
+  // Unborn repo returns empty commits cleanly.
+  const unbornLog = await handlers.get("gitLog")({ cwd: root, limit: 5 });
+  assert.deepEqual(unbornLog, { state: "ready", commits: [] });
+
+  git("remote", "add", "origin", "git@github.com:ABC-xiaoxuan/demo-repo.git");
+  writeFileSync(join(root, "app.txt"), "line1\nline2\n");
+  writeFileSync(join(root, ".gitattributes"), "app.txt diff=evil\n");
+  git("config", "diff.external", command);
+  git("config", "diff.evil.textconv", command);
+  git("add", ".");
+  git("commit", "-m", "feat: initial release");
+
+  writeFileSync(join(root, "app.txt"), "line1\nline2-stashed\n");
+  git("stash", "push", "-m", "wip");
+
+  writeFileSync(join(root, "app.txt"), "line1\nline2-edited\nline3\n");
+  writeFileSync(join(root, "new-untracked.txt"), "hello\nworld\n");
+  writeFileSync(join(root, "bin.dat"), Buffer.from([0, 1, 2, 3, 0, 255]));
+
+  const status = await handlers.get("gitStatus")({ cwd: root, forceRefresh: true });
+  assert.equal(status.state, "ready");
+  assert.equal(status.headSubject, "feat: initial release");
+  assert.equal(typeof status.headCommitTime, "number");
+  assert.equal(status.stashCount, 1);
+  assert.equal(status.remoteRepoUrl, "https://github.com/ABC-xiaoxuan/demo-repo");
+  assert.equal(status.remoteBranchUrl, "https://github.com/ABC-xiaoxuan/demo-repo/tree/main");
+
+  // Tracked unstaged diff must work without running diff.external or textconv.
+  const trackedDiff = await handlers.get("gitDiff")({ cwd: root, path: "app.txt", kind: "unstaged" });
+  assert.equal(existsSync(marker), false, "sandboxed gitDiff must never execute diff.external or textconv");
+  assert.equal(trackedDiff.state, "ready");
+  assert.equal(trackedDiff.additions, 2);
+  assert.equal(trackedDiff.deletions, 1);
+  assert.equal(trackedDiff.binary, false);
+
+  // Untracked text & binary files.
+  const untrackedDiff = await handlers.get("gitDiff")({
+    cwd: root,
+    path: "new-untracked.txt",
+    kind: "untracked",
+  });
+  assert.equal(untrackedDiff.state, "ready");
+  assert.equal(untrackedDiff.additions, 2);
+  assert.equal(untrackedDiff.lines[0].text, "+hello");
+
+  const binDiff = await handlers.get("gitDiff")({ cwd: root, path: "bin.dat", kind: "untracked" });
+  assert.equal(binDiff.state, "ready");
+  assert.equal(binDiff.binary, true);
+
+  // Path traversal rejected.
+  const badPath = await handlers.get("gitDiff")({ cwd: root, path: "../escape.txt", kind: "untracked" });
+  assert.deepEqual(badPath, { state: "unavailable", reason: "invalid-path" });
+
+  // Recent log returns latest commits.
+  const log = await handlers.get("gitLog")({ cwd: root, limit: 5 });
+  assert.equal(log.state, "ready");
+  assert.equal(log.commits.length, 1);
+  assert.equal(log.commits[0].subject, "feat: initial release");
+});
+
+test("web frontend v0.4.0 supports stat filtering, copy all paths, inline diff, recent commits, stash/remote links, expand >30 files, and compact tail truncation", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><body><div data-cx-region="app"><main data-cx-region="conversation"><div data-cx-region="composer-dock"><span id="meter"></span></div></main></div></body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  const copiedTexts = [];
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      language: "zh-CN",
+      clipboard: {
+        async writeText(text) {
+          copiedTexts.push(text);
+        },
+      },
+    },
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  try {
+    const controller = new AbortController();
+    const storageListeners = new Set();
+    let storedSettings = {
+      pollIntervalSec: "0",
+      showAheadBehindInPill: true,
+      includeUntracked: true,
+      followActiveWorktree: true,
+      compactPill: false,
+    };
+    const manyFiles = [
+      { path: "src/staged.ts", code: "M", kind: "staged" },
+      { path: "src/both.ts", code: "MM", kind: "both" },
+      ...Array.from({ length: 33 }, (_, i) => ({
+        path: `src/file-${String(i + 1).padStart(2, "0")}.ts`,
+        code: "?",
+        kind: "untracked",
+      })),
+    ];
+    let diffInvocations = 0;
+    let logInvocations = 0;
+
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          const parent =
+            target === "composer-dock"
+              ? document.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]')
+              : null;
+          if (!parent) return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") parent.prepend(container);
+          else parent.append(container);
+          return { container, dispose: () => container.remove() };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: {
+        get: async () => ({ ...storedSettings }),
+        set: async (v) => v,
+        onChange(fn) {
+          storageListeners.add(fn);
+          return () => storageListeners.delete(fn);
+        },
+      },
+      backend: {
+        async invoke(method, params) {
+          if (method === "gitDiff") {
+            diffInvocations++;
+            return {
+              state: "ready",
+              path: params.path,
+              additions: 2,
+              deletions: 1,
+              binary: false,
+              truncated: false,
+              lines: [
+                { type: "hunk", text: "@@ -1,2 +1,3 @@" },
+                { type: "del", text: "-oldLine()" },
+                { type: "add", text: "+newLine()" },
+                { type: "add", text: "+extraLine()" },
+              ],
+            };
+          }
+          if (method === "gitLog") {
+            logInvocations++;
+            return {
+              state: "ready",
+              commits: [
+                {
+                  hash: "abcdef1234567890",
+                  shortHash: "abcdef1",
+                  time: Math.floor(Date.now() / 1_000) - 120,
+                  author: "Alice",
+                  subject: "feat: add diff preview",
+                },
+              ],
+            };
+          }
+          return {
+            state: "ready",
+            root: "/repo/big",
+            sessionRoot: "/repo/big",
+            relativeCwd: null,
+            branch: "feature/codexhost-2026-worktree-switcher",
+            head: "abcdef1234567890",
+            headSubject: "feat: add diff preview",
+            headCommitTime: Math.floor(Date.now() / 1_000) - 120,
+            upstream: "origin/feature/codexhost-2026-worktree-switcher",
+            ahead: 3,
+            behind: 0,
+            remoteRepoUrl: "https://github.com/ABC-xiaoxuan/demo",
+            remoteBranchUrl: "https://github.com/ABC-xiaoxuan/demo/tree/feature/codexhost-2026-worktree-switcher",
+            stashCount: 2,
+            isWorktree: false,
+            autoFollowedWorktree: false,
+            pinnedWorktree: false,
+            namedLinkedWorktreeCount: 1,
+            worktrees: [
+              {
+                path: "/repo/big",
+                name: "big",
+                branch: "feature/codexhost-2026-worktree-switcher",
+                head: null,
+                operation: null,
+                isMain: true,
+                isTemp: false,
+                locked: false,
+                active: true,
+                activityMs: Date.now() - 60_000,
+              },
+              {
+                path: "/repo/big-wt",
+                name: "big-wt",
+                branch: "fix/bug",
+                head: null,
+                operation: null,
+                isMain: false,
+                isTemp: false,
+                locked: false,
+                active: false,
+                activityMs: Date.now() - 5 * 60_000,
+              },
+            ],
+            operation: null,
+            includeUntracked: true,
+            durationMs: 22,
+            headFingerprint: "fp-1",
+            changedFiles: manyFiles.length,
+            staged: 2,
+            unstaged: 1,
+            untracked: 33,
+            conflicted: 0,
+            files: manyFiles,
+            filesTruncated: 0,
+            checkedAt: "2026-12-03T06:00:00.000Z",
+          };
+        },
+      },
+      session: {
+        getActive: () => ({
+          id: "s-v4",
+          title: "Big",
+          cwd: "/repo/big",
+          workspaceId: "ws-1",
+          isBlank: false,
+          isRemote: false,
+          running: false,
+        }),
+        onChange: () => () => {},
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Long branch name preserves prefix + tail in pill!
+    let pill = document.querySelector(".cx-git-ext-pill");
+    assert.ok(pill);
+    assert.match(pill.textContent, /^feature\/….*switcher/);
+    assert.match(pill.textContent, /\+1 WT/);
+    assert.match(pill.textContent, /↑3/);
+
+    // Compact mode hides ↑↓ and +1 WT and marks data-compact.
+    storedSettings = { ...storedSettings, compactPill: true };
+    for (const fn of storageListeners) fn({ ...storedSettings });
+    assert.equal(document.querySelector(".cx-git-ext-anchor").dataset.compact, "true");
+    pill = document.querySelector(".cx-git-ext-pill");
+    assert.doesNotMatch(pill.textContent, /\+1 WT/);
+    assert.doesNotMatch(pill.textContent, /↑3/);
+
+    // Open popover: verify stash badge, last commit summary, remote links, and >30 file collapse.
+    pill.click();
+    const panel = document.querySelector(".cx-git-ext-panel");
+    assert.ok(panel);
+    assert.match(panel.textContent, /Stash 2/);
+    assert.match(panel.textContent, /feat: add diff preview/);
+    const extLinks = panel.querySelectorAll(".cx-git-ext-extlink");
+    assert.equal(extLinks.length, 2);
+    assert.equal(extLinks[0].getAttribute("rel"), "noopener noreferrer");
+
+    assert.equal(panel.querySelectorAll(".cx-git-ext-file-item").length, 30);
+    panel.querySelector(".cx-git-ext-expand-btn").click();
+    assert.equal(panel.querySelectorAll(".cx-git-ext-file-item").length, 35);
+
+    // Click Staged stat card -> filters to staged + both (2 files).
+    const statButtons = panel.querySelectorAll(".cx-git-ext-stat");
+    statButtons[0].click();
+    assert.equal(panel.querySelectorAll(".cx-git-ext-file-item").length, 2);
+
+    // Copy all filtered paths button copies both paths separated by newline.
+    panel.querySelector(".cx-git-ext-copy-all").click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(copiedTexts.at(-1), "src/staged.ts\nsrc/both.ts");
+
+    // Clicking a changed file expands inline read-only diff preview.
+    assert.equal(diffInvocations, 0);
+    panel.querySelector(".cx-git-ext-file-btn").click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(diffInvocations, 1);
+    const drawer = panel.querySelector(".cx-git-ext-diff-drawer");
+    assert.ok(drawer);
+    assert.match(drawer.textContent, /\+2/);
+    assert.match(drawer.textContent, /-1/);
+    assert.match(drawer.textContent, /\+newLine\(\)/);
+
+    // Expanding recent commits fetches gitLog on demand.
+    assert.equal(logInvocations, 0);
+    panel.querySelector(".cx-git-ext-log-toggle").click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(logInvocations, 1);
+    assert.match(panel.querySelector(".cx-git-ext-commits").textContent, /abcdef1/);
 
     controller.abort();
     dispose?.();
