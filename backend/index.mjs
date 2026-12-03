@@ -188,6 +188,11 @@ function isTimeoutError(error) {
   return error.killed === true || error.signal === "SIGTERM" || error.code === "ETIMEDOUT";
 }
 
+function isMaxBufferError(error) {
+  if (!error || typeof error !== "object") return false;
+  return error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+}
+
 async function pathExists(target) {
   try {
     await access(target);
@@ -592,6 +597,7 @@ export class WorkspaceGitStatusReader {
       fileStamp(join(commonDir, "refs", "heads", ...refParts)),
       fileStamp(join(commonDir, "packed-refs")),
       fileStamp(join(commonDir, "config")),
+      fileStamp(join(gitDir, "config.worktree")),
       upstreamParts ? fileStamp(join(commonDir, "refs", "remotes", ...upstreamParts)) : "none",
       upstreamParts ? fileStamp(join(commonDir, "refs", "heads", ...upstreamParts)) : "none",
     ]);
@@ -617,6 +623,7 @@ export class WorkspaceGitStatusReader {
             stamps[1],
             stamps[2],
             stamps[3],
+            stamps[4],
             await fileStamp(join(commonDir, "refs", "remotes", ...nextUpstreamParts)),
             await fileStamp(join(commonDir, "refs", "heads", ...nextUpstreamParts)),
           ]
@@ -773,6 +780,20 @@ export class WorkspaceGitStatusReader {
 
   async #resolveTargetWorktree(sessionLayout, scan, { followActiveWorktree, targetCwd }) {
     if (targetCwd === "__main__") {
+      if (sessionLayout.isWorktree && scan.mainEntry) {
+        return {
+          targetLayout: {
+            root: scan.mainEntry.path,
+            gitDir: scan.mainEntry.gitDir,
+            commonDir: sessionLayout.commonDir,
+            canonGitDir: scan.mainEntry.canonGitDir,
+            isWorktree: false,
+            relativeCwd: null,
+          },
+          autoFollowedWorktree: false,
+          pinnedWorktree: true,
+        };
+      }
       return { targetLayout: sessionLayout, autoFollowedWorktree: false, pinnedWorktree: true };
     }
     if (targetCwd) {
@@ -1014,6 +1035,9 @@ export class WorkspaceGitStatusReader {
       const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
       if (isTimeoutError(error)) {
         return { state: "unavailable", reason: "timeout", durationMs };
+      }
+      if (isMaxBufferError(error)) {
+        return { state: "unavailable", reason: "output-too-large", durationMs };
       }
       if (
         error &&

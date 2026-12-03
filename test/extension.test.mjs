@@ -46,7 +46,7 @@ test("manifest.json adheres to CodexHost manifestVersion 2 contract and settings
   const manifest = JSON.parse(readFileSync(join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.id, "git-branch-status");
-  assert.equal(manifest.version, "0.3.2");
+  assert.equal(manifest.version, "0.3.3");
   assert.equal(manifest.repository, "https://github.com/ABC-xiaoxuan/codexhost-git-branch-status");
   assert.equal(typeof manifest.name.en, "string");
   assert.equal(typeof manifest.name["zh-CN"], "string");
@@ -639,8 +639,10 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     "child-1": { sessionId: "child-1", parentSessionId: "thread-2", cwd: null, running: false, blank: false },
   };
   let fetchCalls = 0;
+  let lastFetchSignal = null;
   globalThis.fetch = async (_url, init) => {
     fetchCalls++;
+    lastFetchSignal = init?.signal ?? null;
     await new Promise((r) => setTimeout(r, 25));
     const body = JSON.parse(init.body);
     const id = body.payload.args.request.sessionId;
@@ -726,6 +728,7 @@ test("web frontend falls back cleanly on current CodexHost without api.session o
     let pill = document.querySelector(".cx-git-ext-pill");
     assert.ok(pill, "Compat mode must not livelock under concurrent DOM mutations");
     assert.equal(fetchCalls, 1, "Must not spam session/list while lookup is already in flight");
+    assert.strictEqual(lastFetchSignal, controller.signal, "Compat session/list fetch must forward api.signal");
     assert.match(pill.textContent, /main/);
     assert.match(pill.textContent, /● 2/);
 
@@ -857,6 +860,36 @@ test("backend auto-follows newly active linked worktree, respects manual pin, an
   assert.equal(pinnedWt.branch, "feat/linux-deploy-kit");
   assert.equal(pinnedWt.isWorktree, true);
   assert.equal(pinnedWt.pinnedWorktree, true);
+
+  // When the session itself runs inside a linked worktree, pinning "__main__" must inspect the main repository.
+  const wtSessionMain = await reader.read(wtDir, {
+    followActiveWorktree: true,
+    targetCwd: "__main__",
+    forceRefresh: true,
+  });
+  assert.equal(wtSessionMain.state, "ready");
+  assert.equal(wtSessionMain.branch, "main");
+  assert.equal(wtSessionMain.isWorktree, false);
+  assert.equal(wtSessionMain.pinnedWorktree, true);
+
+  const wtSessionMainHead = await reader.readHead(wtDir, {
+    followActiveWorktree: true,
+    targetCwd: "__main__",
+  });
+  assert.equal(wtSessionMainHead.state, "ready");
+  assert.equal(wtSessionMainHead.branch, "main");
+  assert.equal(wtSessionMainHead.isWorktree, false);
+  assert.equal(wtSessionMainHead.pinnedWorktree, true);
+
+  // Unpinning returns to the session's own linked worktree.
+  const wtSessionSelf = await reader.read(wtDir, {
+    followActiveWorktree: true,
+    forceRefresh: true,
+  });
+  assert.equal(wtSessionSelf.state, "ready");
+  assert.equal(wtSessionSelf.branch, "feat/linux-deploy-kit");
+  assert.equal(wtSessionSelf.isWorktree, true);
+  assert.equal(wtSessionSelf.pinnedWorktree, false);
 });
 
 test("web frontend displays +N WT badge and lets user switch between main and linked worktrees in popover", async () => {
@@ -1167,6 +1200,208 @@ test("web frontend fast gitHead probe switches branch within ~2s even when slow 
     releaseSecondStatus();
     await new Promise((r) => setTimeout(r, 30));
     assert.match(document.querySelector(".cx-git-ext-pill").textContent, /● 1/);
+
+    controller.abort();
+    dispose?.();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    Object.defineProperty(globalThis, "navigator", {
+      value: prevNavigator,
+      configurable: true,
+    });
+    globalThis.MutationObserver = prevMutationObserver;
+    dom.window.close();
+  }
+});
+
+test("web frontend clears stale worktree pin on deletion, coalesces visibilitychange+focus, and shows output-too-large hint", async () => {
+  const { JSDOM } = await loadJsdom();
+  const dom = new JSDOM(
+    `<!doctype html><html lang="zh-CN"><body><div data-cx-region="app"><main data-cx-region="conversation"><div data-cx-region="composer-dock"><span id="meter"></span></div></main></div></body></html>`,
+    { url: "http://localhost:3000/" },
+  );
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevMutationObserver = globalThis.MutationObserver;
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: dom.window.navigator,
+    configurable: true,
+  });
+  globalThis.MutationObserver = dom.window.MutationObserver;
+
+  try {
+    const controller = new AbortController();
+    let wtExists = true;
+    let simulateTooLarge = false;
+    const statusRequests = [];
+    const api = {
+      id: "git-branch-status",
+      apiVersion: 1,
+      signal: controller.signal,
+      dom: {
+        mount(target, position = "append") {
+          const parent =
+            target === "composer-dock"
+              ? document.querySelector('[data-cx-region="conversation"] [data-cx-region="composer-dock"]')
+              : null;
+          if (!parent) return undefined;
+          const container = document.createElement("div");
+          container.setAttribute("data-cx-web-ext-mount", "git-branch-status");
+          if (position === "prepend") parent.prepend(container);
+          else parent.append(container);
+          return { container, dispose: () => container.remove() };
+        },
+        mark() {},
+        unmark() {},
+      },
+      track() {},
+      assets: { url: (p) => p },
+      storage: {
+        get: async () => ({
+          pollIntervalSec: "0",
+          showAheadBehindInPill: true,
+          includeUntracked: true,
+          followActiveWorktree: true,
+        }),
+        set: async (v) => v,
+        onChange: () => () => {},
+      },
+      backend: {
+        async invoke(method, params) {
+          if (method !== "gitStatus") return { state: "unavailable", reason: "git-failed" };
+          statusRequests.push(params);
+          if (simulateTooLarge) {
+            return { state: "unavailable", reason: "output-too-large", durationMs: 300 };
+          }
+          const viewingWt = wtExists && params.targetCwd === "/repo/demo-wt";
+          return {
+            state: "ready",
+            root: viewingWt ? "/repo/demo-wt" : "/repo/demo",
+            sessionRoot: "/repo/demo",
+            relativeCwd: null,
+            branch: viewingWt ? "feat/wt" : "main",
+            head: "abcdef1234567",
+            upstream: null,
+            ahead: null,
+            behind: null,
+            isWorktree: viewingWt,
+            autoFollowedWorktree: false,
+            pinnedWorktree: viewingWt,
+            namedLinkedWorktreeCount: wtExists ? 1 : 0,
+            worktrees: [
+              {
+                path: "/repo/demo",
+                name: "demo",
+                branch: "main",
+                head: null,
+                operation: null,
+                isMain: true,
+                isTemp: false,
+                locked: false,
+                active: !viewingWt,
+              },
+              ...(wtExists
+                ? [
+                    {
+                      path: "/repo/demo-wt",
+                      name: "demo-wt",
+                      branch: "feat/wt",
+                      head: null,
+                      operation: null,
+                      isMain: false,
+                      isTemp: false,
+                      locked: false,
+                      active: viewingWt,
+                    },
+                  ]
+                : [
+                    {
+                      path: "/repo/demo-wt-2",
+                      name: "demo-wt-2",
+                      branch: "feat/other",
+                      head: null,
+                      operation: null,
+                      isMain: false,
+                      isTemp: false,
+                      locked: false,
+                      active: false,
+                    },
+                  ]),
+            ],
+            operation: null,
+            includeUntracked: true,
+            durationMs: 12,
+            headFingerprint: viewingWt ? "wt" : "main",
+            changedFiles: 0,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            files: [],
+            filesTruncated: 0,
+            checkedAt: "2026-12-03T06:00:00.000Z",
+          };
+        },
+      },
+      session: {
+        getActive: () => ({
+          id: "s-demo",
+          title: "Demo",
+          cwd: "/repo/demo",
+          workspaceId: "ws-1",
+          isBlank: false,
+          isRemote: false,
+          running: false,
+        }),
+        onChange: () => () => {},
+      },
+      settings: { registerPage: () => () => {} },
+      panels: { register: () => () => {} },
+    };
+
+    const dispose = activateWeb(api);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Pin linked worktree via popover.
+    document.querySelector(".cx-git-ext-pill").click();
+    document.querySelectorAll(".cx-git-ext-wt-btn")[1].click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(document.querySelector(".cx-git-ext-wt-auto-btn"), "Pinned worktree should show Auto button");
+
+    // Simulate the pinned worktree being deleted: backend returns pinnedWorktree: false ->
+    // frontend must clear stale pinnedWorktreeTarget, hide Auto button, and stop sending deleted targetCwd.
+    wtExists = false;
+    document.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      document.querySelector(".cx-git-ext-wt-auto-btn"),
+      null,
+      "Stale Auto reset button must disappear once backend reports pinnedWorktree: false",
+    );
+    document.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(statusRequests.at(-1).targetCwd, undefined, "Subsequent refresh must not resend deleted targetCwd");
+
+    // Back-to-back visibilitychange (visible) + window.focus should coalesce into a single forced refresh.
+    const callsBeforeForeground = statusRequests.length;
+    document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    window.dispatchEvent(new dom.window.Event("focus"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      statusRequests.length - callsBeforeForeground,
+      1,
+      "visibilitychange + focus within cooldown must trigger only one forced refresh",
+    );
+
+    // output-too-large reason renders dedicated 2 MiB hint in popover.
+    simulateTooLarge = true;
+    document.querySelector(".cx-git-ext-refresh").click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(document.querySelector(".cx-git-ext-panel").textContent, /2 MiB/);
 
     controller.abort();
     dispose?.();

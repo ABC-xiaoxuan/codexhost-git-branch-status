@@ -15,6 +15,7 @@ const MEDIUM_BACKOFF_MIN_MS = 20_000;
 const SLOW_SCAN_MS = 3_000;
 const SLOW_BACKOFF_MIN_MS = 45_000;
 const SLOW_WARNING_MS = 2_500;
+const FOCUS_REFRESH_COOLDOWN_MS = 500;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const COPY = {
@@ -43,6 +44,8 @@ const COPY = {
     slowHint:
       "Large repository detected — auto-refresh slowed down. Tip: disable 'Scan untracked files' in Plugin Details for faster updates.",
     timeout: "Git status scan timed out (>5s). Consider disabling 'Scan untracked files' in Plugin Details.",
+    outputTooLarge:
+      "Git status output exceeded the 2 MiB safety limit. Disable 'Scan untracked files' in Plugin Details or refine .gitignore.",
     checkedAt: (time, ms) => (typeof ms === "number" ? `Updated ${time} · ${ms}ms` : `Updated ${time}`),
     remote: "Git status is not read directly for remote sessions.",
     failed: "Unable to read Git status for this directory.",
@@ -91,6 +94,7 @@ const COPY = {
     localRefs: "领先/落后计数仅基于本地跟踪引用，不触发网络请求。",
     slowHint: "当前仓库扫描较慢，已自动降低刷新频率；可在插件详情关闭「扫描未跟踪文件」提速。",
     timeout: "Git 状态扫描超时（>5s），建议在插件详情关闭「扫描未跟踪文件」。",
+    outputTooLarge: "Git 状态输出超过 2 MiB 安全上限，建议在插件详情关闭「扫描未跟踪文件」或完善 .gitignore。",
     checkedAt: (time, ms) => (typeof ms === "number" ? `更新时间 ${time} · ${ms}ms` : `更新时间 ${time}`),
     remote: "远程会话暂不直接读取本机 Git 状态。",
     failed: "无法读取当前目录的 Git 状态。",
@@ -495,7 +499,7 @@ function createCompatSessionSource(signal) {
     inFlightSessionId = sessionId;
     const token = ++lookupToken;
     try {
-      const summary = await fetchSessionSummaryCompat(sessionId);
+      const summary = await fetchSessionSummaryCompat(sessionId, signal);
       if (stopped || signal.aborted || token !== lookupToken || sessionId !== lastSessionId) return;
       if (!summary) {
         emit(null);
@@ -599,6 +603,7 @@ export function activate(api) {
   let domThrottleTimer = null;
   let lastInteractionAt = Date.now();
   let lastInteractionSampleAt = lastInteractionAt;
+  let lastForegroundRefreshAt = 0;
   let lastDurationMs = 0;
   let consecutiveTimeouts = 0;
   const copyTimers = new Set();
@@ -1038,7 +1043,9 @@ export function activate(api) {
           ? copy.remote
           : status.reason === "timeout"
             ? copy.timeout
-            : copy.failed;
+            : status.reason === "output-too-large"
+              ? copy.outputTooLarge
+              : copy.failed;
       popoverEl.append(message);
     }
 
@@ -1222,6 +1229,10 @@ export function activate(api) {
         return;
       }
       if (quick && typeof quick === "object" && quick.state === "ready") {
+        const stalePinCleared = pinnedWorktreeTarget !== null && quick.pinnedWorktree === false;
+        if (stalePinCleared) {
+          pinnedWorktreeTarget = null;
+        }
         const currentReady =
           statusState &&
           statusState.sessionId === session.id &&
@@ -1245,7 +1256,7 @@ export function activate(api) {
         if (typeof quick.fingerprint === "string") {
           lastHeadFingerprint = quick.fingerprint;
         }
-        if (headVisualChanged || fingerprintChanged || !currentReady) {
+        if (stalePinCleared || headVisualChanged || fingerprintChanged || !currentReady) {
           if (headVisualChanged && currentReady) {
             // Reflect branch/worktree/operation switch in the pill immediately without waiting for `git status`.
             statusState = {
@@ -1347,10 +1358,16 @@ export function activate(api) {
         if (result.state === "ready") {
           lastDurationMs = typeof result.durationMs === "number" ? result.durationMs : 0;
           consecutiveTimeouts = 0;
+          if (pinnedWorktreeTarget !== null && result.pinnedWorktree === false) {
+            pinnedWorktreeTarget = null;
+          }
           if (typeof result.headFingerprint === "string") {
             lastHeadFingerprint = result.headFingerprint;
           }
-        } else if (result.state === "unavailable" && result.reason === "timeout") {
+        } else if (
+          result.state === "unavailable" &&
+          (result.reason === "timeout" || result.reason === "output-too-large")
+        ) {
           lastDurationMs = typeof result.durationMs === "number" ? result.durationMs : 5_000;
           consecutiveTimeouts++;
         }
@@ -1463,22 +1480,25 @@ export function activate(api) {
       positionPopover(anchorEl, popoverEl);
     }
   };
+  const triggerForegroundRefresh = () => {
+    const now = Date.now();
+    lastInteractionAt = now;
+    lastInteractionSampleAt = now;
+    if (now - lastForegroundRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return;
+    lastForegroundRefreshAt = now;
+    compatSession?.resync();
+    void fetchStatus({ forceRefresh: true });
+  };
   const onVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
       clearPollTimer();
       clearHeadProbeTimer();
     } else {
-      lastInteractionAt = Date.now();
-      lastInteractionSampleAt = lastInteractionAt;
-      compatSession?.resync();
-      void fetchStatus({ forceRefresh: true });
+      triggerForegroundRefresh();
     }
   };
   const onFocus = () => {
-    lastInteractionAt = Date.now();
-    lastInteractionSampleAt = lastInteractionAt;
-    compatSession?.resync();
-    void fetchStatus({ forceRefresh: true });
+    triggerForegroundRefresh();
   };
 
   document.addEventListener("keydown", onKeyDown);

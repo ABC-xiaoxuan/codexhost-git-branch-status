@@ -45,7 +45,7 @@ CodexHost unified Host extension (`manifestVersion: 2`, `web` + `backend`, zero 
 
 ## Installation
 
-1. Install from the **CodexHost Extension Marketplace**, or download `codexhost-git-branch-status-v0.3.2.zip` from [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases).
+1. Install from the **CodexHost Extension Marketplace**, or download `codexhost-git-branch-status-v0.3.3.zip` from [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases).
 2. In CodexHost Web → **Plugins** (or Desktop → **Settings → Plugins**), import the `.zip` and enable **Git Branch Status**.
 
 ## Development
@@ -72,5 +72,5 @@ npm run build
 
 ### 安装方式
 
-1. 在 CodexHost 插件市场搜索安装，或前往 [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases) 下载 `codexhost-git-branch-status-v0.3.2.zip`。
+1. 在 CodexHost 插件市场搜索安装，或前往 [GitHub Releases](https://github.com/ABC-xiaoxuan/codexhost-git-branch-status/releases) 下载 `codexhost-git-branch-status-v0.3.3.zip`。
 2. 在 CH Web「插件」页面导入 `.zip` 并启用 **Git 分支状态**。
